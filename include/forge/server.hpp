@@ -50,7 +50,18 @@ public:
     std::uint16_t port() const;
 
 private:
-    // CONN-2: your members go here.
+    struct TaskGuard;                                     // RAII guard to decrement active_tasks_ when a worker exits
+    void serve_connection(std::shared_ptr<Socket> sock);  // Worker task loop handling HTTP requests for one client
+
+    ServerOptions options_;              // Server config (host, port, idle_timeout, HTTP parser limits)
+    Handler handler_;                    // APP callback that processes an http::Request into an http::Response
+    Executor& executor_;                 // from forge/executor.hpp. Reference to POOL thread pool executing client tasks
+    Socket listener_;                    // RAII listening socket; auto-closes listening FD on destruction
+    std::uint16_t port_{0};              // Cached bound port (captures OS-assigned port when options_.port == 0)
+    std::atomic<bool> stopped_{false};   // Lock-free shutdown flag checked by accept loop and workers
+    std::mutex mtx_;                     // Protects active_tasks_ during counter updates
+    std::condition_variable cv_;         // Wakes ~Server() once active_tasks_ drops to 0
+    std::size_t active_tasks_{0};        // Number of client worker tasks currently running
 };
 
 }  // namespace forge
