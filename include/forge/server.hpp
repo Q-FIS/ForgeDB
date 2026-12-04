@@ -7,9 +7,15 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 
 #include "forge/executor.hpp"
 #include "forge/http.hpp"
+#include "forge/socket.hpp"
+
 
 namespace forge {
 
