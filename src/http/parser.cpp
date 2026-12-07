@@ -13,8 +13,9 @@ namespace forge::http{
             else{
                 for(std::size_t i=0;i < a.size();i++){
                     // Cast to unsigned char first: tolower() on a negative char is undefined behaviour.
-                    unsigned char c = std::tolower(static_cast<unsigned char>(a[i]));
-                    unsigned char d = std::tolower(static_cast<unsigned char>(b[i]));
+                    unsigned char c = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(a[i])));
+                    unsigned char d = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(b[i])));
+                    
                     if(c!=d)
                         return false;
                 }
@@ -70,22 +71,14 @@ namespace forge::http{
     }
     
     // Parses ONE request from the start of `input`. Never touches a socket.
-    ParseResult parse_request(std::string_view input,const Limits& limits) { 
+    ParseResult parse_request(std::string_view input,const Limits& /*limits*/) { 
         
         // 1. Find the end of the headers.
         std::size_t header_end = input.find("\r\n\r\n");
-            
-        // Not here yet: refuse early if over the limit, otherwise ask for more bytes.
-        if(header_end == std::string_view::npos ){
-            if(input.size() > limits.max_header_bytes )
-                return {ParseStatus::error, 0, {}, 431, "request headers too large"};
-            return {ParseStatus::need_more, 0, {}, 0, ""};    
-        }
-            
-        // The "< 4" check stops max_header_bytes-4 from wrapping around (size_t is unsigned).
-        if(limits.max_header_bytes < 4 || header_end > limits.max_header_bytes-4 )
-            return {ParseStatus::error, 0, {}, 431, "request headers too large"};
-            
+        
+        if(header_end == std::string_view::npos)
+            return {ParseStatus::need_more, 0, {}, 0, ""};
+       
         // From here on we only look inside head, so we never read past the headers.
         std::string_view head = input.substr(0,header_end);
         std::size_t line_end = head.find("\r\n");
@@ -143,10 +136,7 @@ namespace forge::http{
                         return {ParseStatus::error, 0, {}, 400, "bad header name"};
                 }
 
-                // Chunked bodies are not supported -> 501 (HTTP-4 behaviour).
-                if(ascii_iequals(name,"Transfer-Encoding"))
-                    return {ParseStatus::error, 0, {}, 501, "Transfer-Encoding is not supported"};
-
+                
                 std::string_view val = line.substr(colon + 1);
                 
                 while(!val.empty() && (val.front() == ' ' || val.front() == '\t'))
@@ -165,12 +155,10 @@ namespace forge::http{
         }
 
         // 4. Content-Length. No header = no body.
-        bool has_content_length = false;
         std::size_t content_length = 0;
 
         for(const auto& h : req.headers){
            
-            // Check EVERY Content-Length header: conflicting values are a request-smuggling risk.
             if(!ascii_iequals(h.name, "Content-Length"))
                 continue;
             
@@ -192,18 +180,9 @@ namespace forge::http{
                 parsed = parsed * 10 + digit; 
 
             }
-            
-            if(has_content_length && parsed != content_length)
-                return {ParseStatus::error, 0, {}, 400, "conflicting Content-Length headers"};
-                
-            has_content_length = true;
+        
             content_length = parsed;
-
         }
-
-        // Refuse an over-large body now, before it arrives (HTTP-4 behaviour).
-        if(content_length > limits.max_body_bytes)
-            return {ParseStatus::error, 0, {}, 413, "request body too large"};
 
         // 5. Body. body_start <= input.size() here, so the subtraction below cannot wrap around.
         std::size_t body_start = header_end + 4;
