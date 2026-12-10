@@ -1,456 +1,519 @@
-// forge: the command-line client for ForgeDB (component CLI; issue CLI-1).
+// forge: the command-line client for ForgeDB.
+//
+// How this program works:
+// 1. Reads optional global flags (--host and --port) before the command name.
+// 2. Identifies the subcommand (health, put, get, or search) and validates its flags.
+// 3. Builds the HTTP method, URL path, and JSON body (using nlohmann::json).
+// 4. Sends the request through forge::Client and prints the server's response body.
+// 5. Exits with:
+//    - 0 when the server returns HTTP 200..299
+//    - 1 when the server returns a non-2xx HTTP status or cannot be reached
+//    - 2 when the command-line syntax or argument values are invalid
 
-// Include the C++ HTTP client and URL encoder contract.
 #include "forge/client.hpp"
 
-// std::isfinite for rejecting NaN/Inf values inside vector numbers.
+#include <cctype>
+#include <cerrno>
 #include <cmath>
-// Fixed-width integer type std::uint16_t for TCP port numbers.
+#include <cstddef>
 #include <cstdint>
-// Base std::exception and std::invalid_argument for error handling.
+#include <cstdlib>
 #include <exception>
-// std::cout and std::cerr for printing API replies and error messages.
 #include <iostream>
-// std::numeric_limits<int> for checking integer bounds safely.
 #include <limits>
-#include <stdexcept>
-// std::string, std::stoll, std::stof for argument parsing.
 #include <string>
 #include <string_view>
-// std::vector<float> for parsed embedding vectors.
+#include <utility>
 #include <vector>
 
-// nlohmann/json for constructing properly escaped JSON request bodies.
 #include <nlohmann/json.hpp>
-
-// Convenient alias for nlohmann::json.
-using json = nlohmann::json;
 
 namespace {
 
-// Usage help printed to stderr whenever the user supplies an invalid command line (exit code 2).
-const char* USAGE =
-    "Usage:\n"
-    "  forge [--host HOST] [--port PORT] health\n"
-    "  forge [--host HOST] [--port PORT] put "
-    "--id ID --doc DOC --text TEXT --vector 1,2,3 [--meta K=V]...\n"
-    "  forge [--host HOST] [--port PORT] get ID\n"
-    "  forge [--host HOST] [--port PORT] search "
-    "[--vector 1,2,3] [--text TEXT] [--mode M] [--k N]\n";
+// Holds the prepared HTTP request produced by parsing a CLI command.
+struct CliRequest {
+    std::string method; // HTTP method, such as "GET" or "POST".
+    std::string path;   // URL path, such as "/health" or "/v1/chunks/a%2F2".
+    std::string body;   // JSON request body (empty string for GET requests).
+};
 
-// Throws std::invalid_argument so main() prints USAGE and exits with status code 2.
-[[noreturn]] void usage_error(const std::string& message) {
-    throw std::invalid_argument(message);
+// Prints valid command-line syntax to `out` (stdout for --help, stderr for errors).
+void print_usage(std::ostream& out) {
+    out << "Usage:\n"
+        << "  forge [--host HOST] [--port PORT] health\n"
+        << "  forge [--host HOST] [--port PORT] put --id ID --doc DOC --text TEXT --vector V1,V2,... [--meta K=V]...\n"
+        << "  forge [--host HOST] [--port PORT] get ID\n"
+        << "  forge [--host HOST] [--port PORT] search [--vector V1,V2,...] [--text TEXT] [--mode MODE] [--k N]\n";
 }
 
-// Parses a signed 32-bit integer strictly, rejecting trailing characters or out-of-range values.
-int parse_integer(const std::string& value, const std::string& name) {
-    try {
-        // Record how many characters std::stoll consumed.
-        std::size_t used = 0;
-        long long number = std::stoll(value, &used);
+// Prints an error message and usage help to stderr, then returns exit code 2.
+int report_bad_cli(std::string_view message) {
+    std::cerr << "forge: " << message << '\n';
+    print_usage(std::cerr);
+    return 2;
+}
 
-        // Reject partial parses (e.g., "10abc") and integers outside 32-bit int range.
-        if (used != value.size() ||
-            number < std::numeric_limits<int>::min() ||
-            number > std::numeric_limits<int>::max()) {
-            usage_error("Invalid " + name + ": " + value);
-        }
-
-        // Safe narrowing cast after explicit bounds check.
-        return static_cast<int>(number);
-    } catch (const std::invalid_argument&) {
-        // Preserve the usage error thrown above.
-        throw;
-    } catch (...) {
-        // Convert std::out_of_range or other std::stoll errors into a uniform usage error.
-        usage_error("Invalid " + name + ": " + value);
+// Reads the value that follows a flag (for example, the "8080" after "--port").
+// Parameter `index` is passed by reference so this function can advance past the value.
+bool read_flag_value(int argc,
+                     char* argv[],
+                     int& index,
+                     std::string_view flag_name,
+                     std::string_view& out_value) {
+    if (index + 1 >= argc) {
+        std::cerr << "forge: missing value after " << flag_name << '\n';
+        print_usage(std::cerr);
+        return false;
     }
+    // Move `index` forward to the value argument and return it as a string_view.
+    index = index + 1;
+    out_value = argv[index];
+    return true;
 }
 
-// Parses a comma-separated vector string (e.g., "1,0,0") into finite floats.
-std::vector<float> parse_vector(const std::string& value) {
-    // Accumulates parsed float elements.
-    std::vector<float> result;
+// Parses a non-negative integer made only of ASCII digits and checks [min_val, max_val].
+// Rejects empty strings, signs, spaces, or trailing characters (such as "80abc").
+bool parse_int_in_range(std::string_view text, int min_val, int max_val, int& out_value) {
+    if (text.empty()) {
+        return false;
+    }
 
-    // Cursor tracking the start of the current comma-separated number.
+    int value = 0;
+    const int int_max = std::numeric_limits<int>::max();
+
+    for (char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        int digit = ch - '0';
+        // Guard against overflowing `int` before multiplying by 10.
+        if (value > (int_max - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+
+    if (value < min_val || value > max_val) {
+        return false;
+    }
+
+    out_value = value;
+    return true;
+}
+
+// Returns true if `token` starts with a hexadecimal prefix like "0x" or "-0x".
+bool has_hex_prefix(std::string_view token) {
+    if (token.size() >= 2 && token[0] == '0' && (token[1] == 'x' || token[1] == 'X')) {
+        return true;
+    }
+    if (token.size() >= 3 && (token[0] == '+' || token[0] == '-') &&
+        token[1] == '0' && (token[2] == 'x' || token[2] == 'X')) {
+        return true;
+    }
+    return false;
+}
+
+// Parses one numeric token into `out_number`, rejecting whitespace, trailing garbage, and NaN/Inf.
+bool parse_single_double(std::string_view token, double& out_number) {
+    if (token.empty()) {
+        return false;
+    }
+    // std::strtod skips leading spaces automatically, so reject leading whitespace explicitly.
+    if (std::isspace(static_cast<unsigned char>(token[0])) != 0) {
+        return false;
+    }
+    // Only allow standard decimal numbers, not hex floats like "0x1p0".
+    if (has_hex_prefix(token)) {
+        return false;
+    }
+
+    // Copy into a null-terminated std::string because std::strtod expects a C-string.
+    std::string token_str(token);
+    errno = 0;
+    char* end_ptr = nullptr;
+    double value = std::strtod(token_str.c_str(), &end_ptr);
+
+    // Check that strtod consumed every character (rejects tokens like "1abc" or "1.0 ").
+    const char* expected_end = token_str.c_str() + token_str.size();
+    if (end_ptr != expected_end) {
+        return false;
+    }
+
+    // Reject NaN, +Inf, -Inf, and overflow because JSON cannot represent non-finite floats.
+    if (!std::isfinite(value)) {
+        return false;
+    }
+
+    out_number = value;
+    return true;
+}
+
+// Parses a comma-separated list of numbers (e.g. "0.1,0.9,0") into `out_vector`.
+bool parse_vector(std::string_view text, std::vector<double>& out_vector) {
+    if (text.empty()) {
+        return false;
+    }
+
+    out_vector.clear();
     std::size_t start = 0;
 
-    // Loop using <= so a trailing comma (e.g., "1,2,") enters once more and fails on empty piece.
-    while (start <= value.size()) {
-        // Locate the next comma separator, if any.
-        const std::size_t comma = value.find(',', start);
-
-        // Slice out the current number substring.
-        const std::string piece =
-            value.substr(start,
-                         comma == std::string::npos
-                             ? std::string::npos
-                             : comma - start);
-
-        // Reject empty components such as "", ",1", or "1,,2".
-        if (piece.empty()) {
-            usage_error("Vector contains an empty number");
+    while (true) {
+        std::size_t comma = text.find(',', start);
+        std::string_view token;
+        if (comma == std::string_view::npos) {
+            token = text.substr(start);
+        } else {
+            token = text.substr(start, comma - start);
         }
 
-        try {
-            // Track parsed character count so "1abc" is rejected instead of parsed as 1.
-            std::size_t used = 0;
-            float number = std::stof(piece, &used);
-
-            // Reject trailing non-numeric characters as well as NaN/Inf values.
-            if (used != piece.size() || !std::isfinite(number)) {
-                usage_error("Invalid vector number: " + piece);
-            }
-
-            // Store the validated float value.
-            result.push_back(number);
-        } catch (const std::invalid_argument&) {
-            // Re-throw usage errors untouched.
-            throw;
-        } catch (...) {
-            // Convert std::out_of_range or invalid float strings into usage errors.
-            usage_error("Invalid vector number: " + piece);
+        double number = 0.0;
+        if (!parse_single_double(token, number)) {
+            return false;
         }
+        out_vector.push_back(number);
 
-        // Stop after processing the final segment.
-        if (comma == std::string::npos) {
+        // If there was no comma, we just parsed the last element.
+        if (comma == std::string_view::npos) {
             break;
         }
-
-        // Advance past the comma to the next component.
+        // Advance past the comma; a trailing comma like "1,2," yields an empty token next and fails.
         start = comma + 1;
     }
 
-    // Ensure at least one float was parsed.
-    if (result.empty()) {
-        usage_error("Vector must not be empty");
-    }
-
-    // Return the parsed float vector.
-    return result;
+    return !out_vector.empty();
 }
 
-// Parses one "--meta KEY=VALUE" argument and inserts it into the `meta` JSON object.
-void parse_meta(const std::string& value, json& meta) {
-    // Locate the first '=' separating key and value (values may contain '=').
-    const std::size_t equal = value.find('=');
+// Splits a "K=V" metadata string at the first '=' and adds it to `meta_object`.
+bool parse_meta_pair(std::string_view text, nlohmann::json& meta_object) {
+    std::size_t eq_pos = text.find('=');
 
-    // Require '=' and a non-empty key before it.
-    if (equal == std::string::npos || equal == 0) {
-        usage_error("Metadata must use KEY=VALUE format: " + value);
+    // Reject if '=' is missing, key before '=' is empty, or value after '=' is empty.
+    if (eq_pos == std::string_view::npos || eq_pos == 0 || eq_pos + 1 == text.size()) {
+        return false;
     }
 
-    // Split into key and value strings.
-    const std::string key = value.substr(0, equal);
-    const std::string val = value.substr(equal + 1);
-
-    // Record the key-value pair in the JSON object.
-    meta[key] = val;
+    std::string key(text.substr(0, eq_pos));
+    std::string value(text.substr(eq_pos + 1));
+    meta_object[key] = value;
+    return true;
 }
 
-// Ensures an option flag has a following value argument in argv.
-void require_value(int i, int argc, const std::string& option) {
-    if (i + 1 >= argc) {
-        usage_error("Missing value for " + option);
+// Validates arguments for `forge health` and fills `out_req`.
+bool build_health_request(int argc, char* argv[], int index, CliRequest& out_req) {
+    if (index < argc) {
+        report_bad_cli(std::string("unexpected argument for health: ") + argv[index]);
+        return false;
     }
+    out_req.method = "GET";
+    out_req.path = "/health";
+    out_req.body.clear();
+    return true;
 }
 
-// Parses command-specific CLI flags, selects HTTP method/path, and returns the JSON body (or null).
-json build_body(int argc, char* argv[], int start,
-                const std::string& command,
-                std::string& path,
-                std::string& method) {
-    // ---- `forge health` ----------------------------------------------------
-    if (command == "health") {
-        // Reject unexpected positional arguments or flags after `health`.
-        if (start != argc) {
-            usage_error("health does not accept extra arguments");
-        }
+// Parses flags for `forge put` and builds the POST /v1/chunks JSON request.
+bool build_put_request(int argc, char* argv[], int index, CliRequest& out_req) {
+    bool has_id = false;
+    bool has_doc = false;
+    bool has_text = false;
+    bool has_vector = false;
 
-        // Map to GET /health with no request body.
-        method = "GET";
-        path = "/health";
-        return nullptr;
-    }
+    std::string id;
+    std::string doc_id;
+    std::string text;
+    std::vector<double> vector_values;
+    nlohmann::json meta_object = nlohmann::json::object();
 
-    // ---- `forge put ...` ---------------------------------------------------
-    if (command == "put") {
-        // Variables holding parsed put fields.
-        std::string id;
-        std::string doc;
-        std::string text;
-        std::vector<float> vector;
-        // Initialize meta as an empty JSON object `{}` so omitting --meta still sends `{}`.
-        json meta = json::object();
+    while (index < argc) {
+        std::string_view arg = argv[index];
+        std::string_view val;
 
-        // Track which required options were provided.
-        bool has_id = false;
-        bool has_doc = false;
-        bool has_text = false;
-        bool has_vector = false;
-
-        // Parse every option following `put`.
-        for (int i = start; i < argc; ++i) {
-            const std::string option = argv[i];
-
-            if (option == "--id") {
-                require_value(i, argc, option);
-                id = argv[++i];
-                has_id = true;
-            } else if (option == "--doc") {
-                require_value(i, argc, option);
-                doc = argv[++i];
-                has_doc = true;
-            } else if (option == "--text") {
-                require_value(i, argc, option);
-                text = argv[++i];
-                has_text = true;
-            } else if (option == "--vector") {
-                require_value(i, argc, option);
-                vector = parse_vector(argv[++i]);
-                has_vector = true;
-            } else if (option == "--meta") {
-                require_value(i, argc, option);
-                parse_meta(argv[++i], meta);
-            } else {
-                // Fail loudly on unrecognized flags or stray positional arguments.
-                usage_error("Unknown put option: " + option);
+        if (arg == "--id") {
+            if (!read_flag_value(argc, argv, index, arg, val)) {
+                return false;
             }
-        }
-
-        // Enforce required fields: --id (non-empty), --doc, --text, and --vector.
-        if (!has_id || !has_doc || !has_text || !has_vector || id.empty()) {
-            usage_error("put requires --id, --doc, --text and --vector");
-        }
-
-        // Map to POST /v1/chunks with the chunk JSON body.
-        method = "POST";
-        path = "/v1/chunks";
-
-        // The HTTP API names the document field `doc_id`, while the CLI flag is `--doc`.
-        return json{
-            {"id", id},
-            {"doc_id", doc},
-            {"text", text},
-            {"vector", vector},
-            {"meta", meta}
-        };
-    }
-
-    // ---- `forge get <ID>` --------------------------------------------------
-    if (command == "get") {
-        // Require exactly one positional ID argument after `get`.
-        if (start + 1 != argc) {
-            usage_error("get requires exactly one ID");
-        }
-
-        const std::string id = argv[start];
-
-        // Reject empty chunk IDs.
-        if (id.empty()) {
-            usage_error("ID must not be empty");
-        }
-
-        // Percent-encode the ID (e.g., '/' -> '%2F') and send GET /v1/chunks/{id}.
-        method = "GET";
-        path = "/v1/chunks/" + forge::url_encode(id);
-        return nullptr;
-    }
-
-    // ---- `forge search ...` ------------------------------------------------
-    if (command == "search") {
-        // Variables holding parsed search parameters.
-        std::vector<float> vector;
-        std::string text;
-        std::string mode;
-        // Default number of results matches docs/API.md (k=10).
-        int k = 10;
-
-        // Track which optional search criteria/mode flags were supplied.
-        bool has_vector = false;
-        bool has_text = false;
-        bool has_mode = false;
-
-        // Parse every option following `search`.
-        for (int i = start; i < argc; ++i) {
-            const std::string option = argv[i];
-
-            if (option == "--vector") {
-                require_value(i, argc, option);
-                vector = parse_vector(argv[++i]);
-                has_vector = true;
-            } else if (option == "--text") {
-                require_value(i, argc, option);
-                text = argv[++i];
-                has_text = true;
-            } else if (option == "--mode") {
-                require_value(i, argc, option);
-                mode = argv[++i];
-                has_mode = true;
-            } else if (option == "--k") {
-                require_value(i, argc, option);
-                k = parse_integer(argv[++i], "k");
-            } else {
-                // Fail loudly on unrecognized flags or positional args.
-                usage_error("Unknown search option: " + option);
+            id = std::string(val);
+            has_id = true;
+        } else if (arg == "--doc") {
+            if (!read_flag_value(argc, argv, index, arg, val)) {
+                return false;
             }
-        }
-
-        // At least one of --vector or --text must be supplied.
-        if (!has_vector && !has_text) {
-            usage_error("search requires --vector or --text");
-        }
-
-        // Enforce ForgeDB's valid k range [1, 1000].
-        if (k < 1 || k > 1000) {
-            usage_error("--k must be between 1 and 1000");
-        }
-
-        // Auto-select mode when --mode is omitted: hybrid if both, else whichever was given.
-        if (!has_mode) {
-            if (has_vector && has_text) {
-                mode = "hybrid";
-            } else if (has_vector) {
-                mode = "vector";
-            } else {
-                mode = "keyword";
+            doc_id = std::string(val);
+            has_doc = true;
+        } else if (arg == "--text") {
+            if (!read_flag_value(argc, argv, index, arg, val)) {
+                return false;
             }
+            text = std::string(val);
+            has_text = true;
+        } else if (arg == "--vector") {
+            if (!read_flag_value(argc, argv, index, arg, val)) {
+                return false;
+            }
+            if (!parse_vector(val, vector_values)) {
+                report_bad_cli("invalid --vector (expected comma-separated finite numbers)");
+                return false;
+            }
+            has_vector = true;
+        } else if (arg == "--meta") {
+            if (!read_flag_value(argc, argv, index, arg, val)) {
+                return false;
+            }
+            if (!parse_meta_pair(val, meta_object)) {
+                report_bad_cli("invalid --meta (expected non-empty K=V)");
+                return false;
+            }
+        } else {
+            report_bad_cli(std::string("unexpected argument for put: ") + std::string(arg));
+            return false;
         }
 
-        // Validate that explicit --mode is one of the three supported modes.
-        if (mode != "vector" && mode != "keyword" && mode != "hybrid") {
-            usage_error("Invalid search mode: " + mode);
-        }
-
-        // Ensure vector/hybrid searches include --vector.
-        if ((mode == "vector" || mode == "hybrid") && !has_vector) {
-            usage_error("This search mode requires --vector");
-        }
-
-        // Ensure keyword/hybrid searches include --text.
-        if ((mode == "keyword" || mode == "hybrid") && !has_text) {
-            usage_error("This search mode requires --text");
-        }
-
-        // Construct the JSON search request object.
-        json request = {
-            {"mode", mode},
-            {"k", k}
-        };
-
-        // Attach vector only when provided.
-        if (has_vector) {
-            request["vector"] = vector;
-        }
-
-        // Attach text only when provided.
-        if (has_text) {
-            request["text"] = text;
-        }
-
-        // Map to POST /v1/search.
-        method = "POST";
-        path = "/v1/search";
-
-        return request;
+        index = index + 1;
     }
 
-    // Any command other than health/put/get/search is a CLI usage error (exit 2).
-    usage_error("Unknown command: " + command);
+    if (!has_id || !has_doc || !has_text || !has_vector) {
+        report_bad_cli("put requires --id, --doc, --text, and --vector");
+        return false;
+    }
+    if (id.empty()) {
+        report_bad_cli("--id must not be empty");
+        return false;
+    }
+
+    // Use nlohmann::json so special characters (like quotes in `text`) are escaped safely.
+    nlohmann::json json_body;
+    json_body["id"] = id;
+    json_body["doc_id"] = doc_id;
+    json_body["text"] = text;
+    json_body["vector"] = vector_values;
+    json_body["meta"] = meta_object;
+
+    out_req.method = "POST";
+    out_req.path = "/v1/chunks";
+    out_req.body = json_body.dump();
+    return true;
+}
+
+// Parses arguments for `forge get ID` and builds GET /v1/chunks/<url_encoded_ID>.
+bool build_get_request(int argc, char* argv[], int index, CliRequest& out_req) {
+    if (index >= argc) {
+        report_bad_cli("get requires an ID argument");
+        return false;
+    }
+
+    std::string_view id = argv[index];
+    index = index + 1;
+
+    if (index < argc) {
+        report_bad_cli(std::string("unexpected argument for get: ") + argv[index]);
+        return false;
+    }
+    if (id.empty()) {
+        report_bad_cli("get ID must not be empty");
+        return false;
+    }
+
+    // Percent-encode the ID so characters like '/' stay part of the single {id} path segment.
+    out_req.method = "GET";
+    out_req.path = "/v1/chunks/" + forge::url_encode(id);
+    out_req.body.clear();
+    return true;
+}
+
+// Parses flags for `forge search` and builds the POST /v1/search JSON request.
+bool build_search_request(int argc, char* argv[], int index, CliRequest& out_req) {
+    bool has_vector = false;
+    bool has_text = false;
+    bool has_mode = false;
+    bool has_k = false;
+
+    std::vector<double> vector_values;
+    std::string text;
+    std::string mode;
+    int k_value = 10;
+
+    while (index < argc) {
+        std::string_view arg = argv[index];
+        std::string_view val;
+
+        if (arg == "--vector") {
+            if (!read_flag_value(argc, argv, index, arg, val)) {
+                return false;
+            }
+            if (!parse_vector(val, vector_values)) {
+                report_bad_cli("invalid --vector (expected comma-separated finite numbers)");
+                return false;
+            }
+            has_vector = true;
+        } else if (arg == "--text") {
+            if (!read_flag_value(argc, argv, index, arg, val)) {
+                return false;
+            }
+            text = std::string(val);
+            has_text = true;
+        } else if (arg == "--mode") {
+            if (!read_flag_value(argc, argv, index, arg, val)) {
+                return false;
+            }
+            if (val != "vector" && val != "keyword" && val != "hybrid") {
+                report_bad_cli("invalid --mode (expected vector, keyword, or hybrid)");
+                return false;
+            }
+            mode = std::string(val);
+            has_mode = true;
+        } else if (arg == "--k") {
+            if (!read_flag_value(argc, argv, index, arg, val)) {
+                return false;
+            }
+            if (!parse_int_in_range(val, 1, 1000, k_value)) {
+                report_bad_cli("invalid --k (must be an integer from 1 to 1000)");
+                return false;
+            }
+            has_k = true;
+        } else {
+            report_bad_cli(std::string("unexpected argument for search: ") + std::string(arg));
+            return false;
+        }
+
+        index = index + 1;
+    }
+
+    if (!has_vector && !has_text) {
+        report_bad_cli("search requires --vector, --text, or both");
+        return false;
+    }
+
+    // Choose default mode when --mode was not given explicitly.
+    if (!has_mode) {
+        if (has_vector && has_text) {
+            mode = "hybrid";
+        } else if (has_vector) {
+            mode = "vector";
+        } else {
+            mode = "keyword";
+        }
+    }
+
+    // Make sure the chosen mode actually has the inputs it requires.
+    if ((mode == "vector" || mode == "hybrid") && !has_vector) {
+        report_bad_cli(mode + " search requires --vector");
+        return false;
+    }
+    if ((mode == "keyword" || mode == "hybrid") && !has_text) {
+        report_bad_cli(mode + " search requires --text");
+        return false;
+    }
+
+    nlohmann::json json_body;
+    json_body["mode"] = mode;
+    if (has_vector) {
+        json_body["vector"] = vector_values;
+    }
+    if (has_text) {
+        json_body["text"] = text;
+    }
+    if (has_k) {
+        json_body["k"] = k_value;
+    }
+
+    out_req.method = "POST";
+    out_req.path = "/v1/search";
+    out_req.body = json_body.dump();
+    return true;
 }
 
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    try {
-        // Default connection settings matching ForgeDB server defaults.
-        std::string host = "127.0.0.1";
-        int port = 8080;
+    // Default server address and port when --host / --port are omitted.
+    std::string host = "127.0.0.1";
+    std::uint16_t port = 8080;
 
-        // Index of the current argument being parsed (skipping argv[0] program name).
-        int i = 1;
+    // Step 1: Parse global options that appear before the command name.
+    // `index` starts at 1 because argv[0] is the program name ("forge").
+    int index = 1;
+    while (index < argc) {
+        std::string_view arg = argv[index];
 
-        // Parse global options (--host, --port) that appear before the subcommand.
-        while (i < argc) {
-            const std::string option = argv[i];
-
-            if (option == "--host") {
-                require_value(i, argc, option);
-                host = argv[++i];
-
-                // Reject an empty host string.
-                if (host.empty()) {
-                    usage_error("Host must not be empty");
-                }
-                ++i;
-            } else if (option == "--port") {
-                require_value(i, argc, option);
-                port = parse_integer(argv[++i], "port");
-                ++i;
-
-                // Validate TCP port number range [1, 65535].
-                if (port < 1 || port > 65535) {
-                    usage_error("Port must be between 1 and 65535");
-                }
-            } else {
-                // First non-global argument is the subcommand; stop global option parsing.
-                break;
+        if (arg == "--help" || arg == "-h") {
+            print_usage(std::cout);
+            return 0;
+        }
+        if (arg == "--host") {
+            std::string_view val;
+            if (!read_flag_value(argc, argv, index, arg, val)) {
+                return 2;
             }
+            if (val.empty()) {
+                return report_bad_cli("--host must not be empty");
+            }
+            host = std::string(val);
+            index = index + 1;
+        } else if (arg == "--port") {
+            std::string_view val;
+            if (!read_flag_value(argc, argv, index, arg, val)) {
+                return 2;
+            }
+            int parsed_port = 0;
+            if (!parse_int_in_range(val, 1, 65535, parsed_port)) {
+                return report_bad_cli("invalid --port (must be an integer from 1 to 65535)");
+            }
+            port = static_cast<std::uint16_t>(parsed_port);
+            index = index + 1;
+        } else if (arg.starts_with('-')) {
+            return report_bad_cli(std::string("unknown global option: ") + std::string(arg));
+        } else {
+            // Reached the command name (first non-option argument).
+            break;
         }
+    }
 
-        // Require a subcommand after global options.
-        if (i >= argc) {
-            usage_error("Missing command");
-        }
+    if (index >= argc) {
+        return report_bad_cli("missing command");
+    }
 
-        // Read the subcommand name and advance past it.
-        const std::string command = argv[i++];
+    // Step 2: Identify the command and build the HTTP request details.
+    std::string_view command = argv[index];
+    index = index + 1;
 
-        // Populated by build_body() with the target HTTP method and request path.
-        std::string method;
-        std::string path;
+    CliRequest request_data;
+    bool ok = false;
 
-        // Parse subcommand options and build the JSON payload (or null for GET).
-        json request_body =
-            build_body(argc, argv, i, command, path, method);
+    if (command == "health") {
+        ok = build_health_request(argc, argv, index, request_data);
+    } else if (command == "put") {
+        ok = build_put_request(argc, argv, index, request_data);
+    } else if (command == "get") {
+        ok = build_get_request(argc, argv, index, request_data);
+    } else if (command == "search") {
+        ok = build_search_request(argc, argv, index, request_data);
+    } else {
+        return report_bad_cli(std::string("unknown command: ") + std::string(command));
+    }
 
-        // Serialize the JSON object to a UTF-8 string when a body is present.
-        std::string body;
+    if (!ok) {
+        // The command builder already printed an error message and usage to stderr.
+        return 2;
+    }
 
-        if (!request_body.is_null()) {
-            body = request_body.dump();
-        }
-
-        // Create a ForgeDB HTTP/1.1 client and send the request.
-        forge::Client client(host, static_cast<std::uint16_t>(port));
-
+    // Step 3: Connect to the server, send the HTTP request, and print the response.
+    try {
+        forge::Client client(host, port);
         forge::HttpReply reply =
-            client.request(method, path, body);
+            client.request(request_data.method, request_data.path, request_data.body);
 
-        // Always print the raw HTTP response body followed by a newline on stdout.
+        // Always print the server's response body to stdout followed by a newline.
         std::cout << reply.body << '\n';
 
-        // Exit 0 for any HTTP 2xx success status.
-        if (reply.status >= 200 && reply.status < 300) {
+        // Exit 0 for 2xx HTTP success codes; exit 1 for 4xx/5xx error responses.
+        if (reply.status >= 200 && reply.status <= 299) {
             return 0;
         }
 
-        // Print non-2xx HTTP status diagnostic on stderr and exit 1.
-        std::cerr << "forge: server returned HTTP "
-                  << reply.status << '\n';
-
+        std::cerr << "forge: server returned HTTP " << reply.status << '\n';
         return 1;
-
-    } catch (const std::invalid_argument& e) {
-        // Exit 2 for CLI syntax/validation errors, printing the reason and usage text.
-        std::cerr << "forge: " << e.what() << '\n';
-        std::cerr << USAGE;
-        return 2;
-
-    } catch (const std::exception& e) {
-        // Exit 1 for network/runtime failures (e.g., connection refused) with a stderr message.
-        std::cerr << "forge: " << e.what() << '\n';
+    } catch (const std::exception& err) {
+        // Network, connection, or malformed-response errors land here and return exit code 1.
+        std::cerr << "forge: " << err.what() << '\n';
         return 1;
     }
 }
