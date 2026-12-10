@@ -1,0 +1,41 @@
+
+name: SEC-2 API Key Security
+
+on:
+  push:
+    branches:
+      - main
+      - sec-2-api-key-security
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  sec-2-tests:
+    name: Build and test SEC-2
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake \
+            ninja-build \
+            g++ \
+            python3
+
+      - name: Configure Debug
+        run: cmake --preset debug
+
+      - name: Build Debug
+        run: cmake --build --preset debug -j2
+
+      - name: Run SEC unit tests
+        run: ctest --preset debug -R 'unit.sec' --output-on-failure
+
+      - name: Run SEC-2 black-box test
+        run: ctest --preset debug -R 'blackbox.security' --output-on-failure
