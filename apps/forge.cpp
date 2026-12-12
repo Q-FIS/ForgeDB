@@ -2,23 +2,25 @@
 //
 // How this program works:
 // 1. Reads optional global flags (--host and --port) before the command name.
-// 2. Identifies the subcommand (health, put, get, or search) and validates its flags.
-// 3. Builds the HTTP method, URL path, and JSON body (using nlohmann::json).
-// 4. Sends the request through forge::Client and prints the server's response body.
+// 2. Identifies the subcommand (health, put, get, search, or load) and validates its flags.
+// 3. Builds and sends the HTTP request(s) through forge::Client.
+// 4. Prints the server's response (or JSON summary for `load`) on stdout.
 // 5. Exits with:
-//    - 0 when the server returns HTTP 200..299
-//    - 1 when the server returns a non-2xx HTTP status or cannot be reached
+//    - 0 on success (2xx HTTP status, or `load` with 0 failed lines)
+//    - 1 on HTTP error, connection failure, file read error, or failed `load` lines
 //    - 2 when the command-line syntax or argument values are invalid
 
 #include "forge/client.hpp"
 
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -43,7 +45,8 @@ void print_usage(std::ostream& out) {
         << "  forge [--host HOST] [--port PORT] health\n"
         << "  forge [--host HOST] [--port PORT] put --id ID --doc DOC --text TEXT --vector V1,V2,... [--meta K=V]...\n"
         << "  forge [--host HOST] [--port PORT] get ID\n"
-        << "  forge [--host HOST] [--port PORT] search [--vector V1,V2,...] [--text TEXT] [--mode MODE] [--k N]\n";
+        << "  forge [--host HOST] [--port PORT] search [--vector V1,V2,...] [--text TEXT] [--mode MODE] [--k N]\n"
+        << "  forge [--host HOST] [--port PORT] load FILE.jsonl\n";
 }
 
 // Prints an error message and usage help to stderr, then returns exit code 2.
@@ -421,6 +424,130 @@ bool build_search_request(int argc, char* argv[], int index, CliRequest& out_req
     return true;
 }
 
+// Validates the FILE.jsonl argument for `forge load FILE.jsonl`.
+bool parse_load_args(int argc, char* argv[], int index, std::string& out_file_path) {
+    if (index >= argc) {
+        report_bad_cli("load requires a FILE.jsonl argument");
+        return false;
+    }
+
+    out_file_path = argv[index];
+    index = index + 1;
+
+    if (index < argc) {
+        report_bad_cli(std::string("unexpected argument for load: ") + argv[index]);
+        return false;
+    }
+    if (out_file_path.empty()) {
+        report_bad_cli("load file path must not be empty");
+        return false;
+    }
+    return true;
+}
+
+// Extracts the "error" string from a JSON error reply, or falls back to the raw body / status.
+std::string parse_error_message(const forge::HttpReply& reply) {
+    try {
+        nlohmann::json parsed = nlohmann::json::parse(reply.body);
+        if (parsed.is_object() && parsed.contains("error") && parsed["error"].is_string()) {
+            return parsed["error"].get<std::string>();
+        }
+    } catch (const nlohmann::json::parse_error&) {
+        // Not valid JSON; fall back below.
+    }
+
+    if (!reply.body.empty()) {
+        return reply.body;
+    }
+    return "HTTP " + std::to_string(reply.status);
+}
+
+// Streams FILE.jsonl line by line to POST /v1/chunks over one kept-alive Client.
+int run_load(const std::string& host, std::uint16_t port, const std::string& file_path) {
+    constexpr std::size_t kMaxErrors = 10;
+    constexpr std::size_t kProgressEvery = 1000;
+
+    std::ifstream file(file_path);
+    if (!file.is_open()) {
+        std::cerr << "forge: cannot open file: " << file_path << '\n';
+        return 1;
+    }
+
+    // Reuse one Client so all chunks go over a single keep-alive TCP connection.
+    forge::Client client(host, port);
+
+    std::size_t added = 0;
+    std::size_t failed = 0;
+    std::size_t sent = 0;
+    std::size_t line_num = 0;
+    nlohmann::json errors = nlohmann::json::array();
+
+    auto start = std::chrono::steady_clock::now();
+    std::string line;
+
+    try {
+        while (std::getline(file, line)) {
+            line_num = line_num + 1;
+
+            // Strip trailing '\r' so Windows CRLF blank lines become empty and get skipped.
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                continue;
+            }
+
+            // Send the line as-is without parsing it on the client.
+            forge::HttpReply reply = client.request("POST", "/v1/chunks", line);
+            sent = sent + 1;
+
+            if (reply.status >= 200 && reply.status <= 299) {
+                added = added + 1;
+            } else {
+                failed = failed + 1;
+                // Keep at most the first 10 errors to bound report size on large broken files.
+                if (errors.size() < kMaxErrors) {
+                    nlohmann::json entry;
+                    entry["line"] = line_num;
+                    entry["status"] = reply.status;
+                    entry["error"] = parse_error_message(reply);
+                    errors.push_back(entry);
+                }
+            }
+
+            if (sent % kProgressEvery == 0) {
+                double elapsed_s =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                std::size_t rate = 0;
+                if (elapsed_s > 0.0) {
+                    rate = static_cast<std::size_t>(static_cast<double>(sent) / elapsed_s);
+                }
+                std::cerr << "loaded " << sent << " (" << rate << "/s)\n";
+            }
+        }
+    } catch (const std::exception& err) {
+        std::cerr << "forge: " << err.what() << '\n';
+        return 1;
+    }
+
+    // Distinguish normal EOF from a read failure (for example, when file_path is a directory).
+    if (file.bad() || !file.eof()) {
+        std::cerr << "forge: error reading file: " << file_path << '\n';
+        return 1;
+    }
+
+    nlohmann::json report;
+    report["added"] = added;
+    report["failed"] = failed;
+    report["errors"] = errors;
+    std::cout << report.dump() << '\n';
+
+    if (failed > 0) {
+        return 1;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -471,9 +598,17 @@ int main(int argc, char* argv[]) {
         return report_bad_cli("missing command");
     }
 
-    // Step 2: Identify the command and build the HTTP request details.
+    // Step 2: Identify the command and either run `load` directly or build one HTTP request.
     std::string_view command = argv[index];
     index = index + 1;
+
+    if (command == "load") {
+        std::string file_path;
+        if (!parse_load_args(argc, argv, index, file_path)) {
+            return 2;
+        }
+        return run_load(host, port, file_path);
+    }
 
     CliRequest request_data;
     bool ok = false;
