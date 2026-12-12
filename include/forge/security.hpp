@@ -1,13 +1,18 @@
+
 // Protecting the server: rate limits and secret comparison.   (component SEC; issue SEC-1)
 //
 // You may add private members and helpers. Changing a public signature needs
 // the lead's OK: APP calls these.
+
 #pragma once
 
 #include <chrono>
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <map>
+#include <mutex>
+#include <functional>
 
 namespace forge {
 
@@ -44,8 +49,21 @@ public:
     std::size_t tracked_keys() const;
 
 private:
-    // SEC-1: your members go here, e.g. a mutex and a map from key to
-    // {tokens, last refill time, last seen}.
+    // Stores information about one client's token bucket.
+    struct Bucket {
+        double tokens;                  // Currently available tokens
+        Clock::time_point last_refill;  // Last time tokens were refilled
+        Clock::time_point last_seen;    // Last time this client was accessed
+    };
+
+    double rate_;   // Number of tokens added per second
+    double burst_;  // Maximum number of tokens in a bucket
+
+    // Stores one bucket for each client key.
+    std::map<std::string, Bucket, std::less<>> buckets_;
+
+    // Protects shared bucket data from simultaneous thread access.
+    mutable std::mutex mutex_;
 };
 
 /// Compares two secrets in a time that depends only on their lengths, never
