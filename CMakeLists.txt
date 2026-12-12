@@ -21,6 +21,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)  # lets editors (VS Code, CLion) understan
 add_compile_options(-Wall -Wextra -Wpedantic)
 find_package(Threads REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_package(OpenSSL REQUIRED)
 
 # Downloaded automatically the first time you configure.
 include(FetchContent)
@@ -40,7 +41,12 @@ include(GoogleTest)
 file(GLOB_RECURSE FORGE_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
 add_library(forge_core STATIC ${FORGE_SOURCES})
 target_include_directories(forge_core PUBLIC include)
-target_link_libraries(forge_core PUBLIC Threads::Threads nlohmann_json::nlohmann_json)
+target_link_libraries(forge_core PUBLIC
+    Threads::Threads
+    nlohmann_json::nlohmann_json
+    OpenSSL::SSL
+    OpenSSL::Crypto
+)
 
 # ---- The programs ----------------------------------------------------------
 add_executable(forgedb apps/forgedb.cpp)        # the server       (APP)
