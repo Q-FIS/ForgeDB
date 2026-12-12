@@ -31,6 +31,10 @@ struct Config {
     IoMode io = IoMode::threads;
     std::string fsync = "batch";    // "always", "batch" or "never" (WAL-3)
     std::chrono::milliseconds idle_timeout{10'000};
+    std::filesystem::path api_keys;     // --api-keys FILE (SEC-2; empty = auth disabled)
+    double rate_limit = 100.0;          // --rate-limit N req/s per key; burst = 2*N (SEC-2)
+    std::filesystem::path tls_cert;     // --tls-cert FILE (SEC-3; empty = plain TCP)
+    std::filesystem::path tls_key;      // --tls-key FILE (SEC-3)
 };
 
 /// A bad command line. what() is the message to show the user.
