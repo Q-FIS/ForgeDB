@@ -10,3 +10,5 @@ perf.data*
 *.pcap
 *.pcapng
 forge-data/
+# TLS test certificates and private keys
+certs/

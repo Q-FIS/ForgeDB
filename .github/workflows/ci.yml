@@ -14,6 +14,8 @@ jobs:
         preset: [debug, tsan]   # debug = AddressSanitizer + UBSan, tsan = ThreadSanitizer
     steps:
       - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: Let ThreadSanitizer run on this kernel
         if: matrix.preset == 'tsan'
         run: sudo sysctl vm.mmap_rnd_bits=28
