@@ -117,16 +117,25 @@ forge_request_seconds_bucket{route="/v1/search",le="0.001"} 1200
 forge_chunks 1520
 ```
 
+## Authentication and rate limiting (SEC-2)
+
+When `forgedb` is started with `--api-keys FILE`, every request except `GET /health` must include an `Authorization: Bearer <key>` header matching a key in `FILE` (one key per line; `#` comments). `SIGHUP` reloads `FILE` without restarting the server.
+
+- Missing or invalid key: **401** `{"error": "missing or invalid API key"}` with `WWW-Authenticate: Bearer`.
+- Rate limit exceeded (`--rate-limit N` requests/s per key, default 100, burst `2 × N`): **429** `{"error": "rate limit exceeded"}` with `Retry-After: <seconds>` (rounded up).
+
 ## Status codes, all in one place
 
 | Code | When |
 | --- | --- |
 | 200, 201 | Success |
 | 400 | Bad JSON, a bad field, a malformed HTTP request |
+| 401 | Missing or invalid `Authorization: Bearer <key>` when `--api-keys` is set (`WWW-Authenticate: Bearer`) |
 | 404 | No such path, or no such chunk |
 | 405 | The path exists, but not with this method (`Allow` header) |
 | 409 | The chunk id is taken |
 | 413 | The body is over 1 MiB |
+| 429 | Rate limit exceeded for this API key (`Retry-After` header in seconds) |
 | 431 | The request line and headers are over 8 KiB |
 | 500 | A bug in ForgeDB. It should never happen; the server keeps running |
 | 501 | Not built yet (hybrid before KW-5; `Transfer-Encoding: chunked`) |
