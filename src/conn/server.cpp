@@ -38,16 +38,32 @@ void set_recv_timeout(const Socket& sock, std::chrono::milliseconds timeout) {
     );
 }
 
+// Sends an HTTP 503 Service Unavailable response with Retry-After: 1 and Connection: close
+void send_service_unavailable(const Socket& sock) {
+    try {
+        http::Response busy = http::Response::error(503, "server busy");  // Build 503 error response
+        busy.headers.push_back({"Retry-After", "1"});                     // Tell client to retry after 1s
+        send_all(sock, http::serialize(busy, false));                     // Send 503 with Connection: close
+    } catch (const std::system_error&) {
+        // Ignore write errors if client already disconnected before receiving 503
+    }
+}
+
 }  // namespace
 
-// RAII guard so active_tasks_ always decrements when a worker task exits
+// RAII guard: untracks FD, closes Socket under mtx_, and decrements active_tasks_ when worker exits
 struct Server::TaskGuard {
-    Server& server;  // Reference to parent Server owning the task counter
+    Server& server;  // Reference to parent Server owning open_fds_ and active_tasks_
+    Socket& conn;    // Sole Socket owner for this client connection
 
     ~TaskGuard() {
         {
-            std::lock_guard<std::mutex> lock(server.mtx_);  // Lock counter before modifying
-            --server.active_tasks_;                         // Mark this worker task as finished
+            std::lock_guard<std::mutex> lock(server.mtx_);  // Lock before modifying open_fds_ and closing FD
+            if (conn.fd() != -1) {
+                server.open_fds_.erase(conn.fd());          // 1. Remove FD from active set FIRST
+            }
+            --server.active_tasks_;                         // 2. Decrement worker task counter
+            Socket closing = std::move(conn);               // 3. Destroyed before lock -> ::close(fd) runs inside mtx_
         }                                                   // Unlock mutex before notifying to avoid wake-and-block
         server.cv_.notify_all();                            // Wake ~Server() if it is waiting for active_tasks_ == 0
     }
@@ -74,8 +90,13 @@ std::uint16_t Server::port() const {
 void Server::stop() {
     // exchange(true) atomically sets stopped_ = true and returns old value; only first caller runs shutdown
     if (!stopped_.exchange(true)) {
-        if (listener_.fd() != -1) {                        // Guard against invalid/moved-from socket FD
-            ::shutdown(listener_.fd(), SHUT_RDWR);          // Wake blocked ::accept() without freeing the FD number early
+        if (listener_.fd() != -1) {                 // Guard against invalid/moved-from socket FD
+            ::shutdown(listener_.fd(), SHUT_RDWR);  // Wake blocked ::accept() without freeing FD number early
+        }
+
+        std::lock_guard<std::mutex> lock(mtx_);     // Synchronize with open_fds_ inserts/erasures
+        for (int fd : open_fds_) {
+            ::shutdown(fd, SHUT_RD);                // Wake workers blocked in ::recv() (returns 0 / EOF)
         }
     }
 }
@@ -92,8 +113,21 @@ void Server::run() {
             throw;  // Re-throw genuine OS/network errors (e.g., EMFILE, ENOBUFS)
         }
 
-        if (stopped_.load()) {
-            break;  // Guard against race if stop() ran right as accept_client() returned
+        // Enforce hard cap on concurrent open connections
+        bool at_capacity = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (stopped_.load()) {
+                break;  // Guard against race if stop() ran right as accept_client() returned
+            }
+            if (open_fds_.size() >= options_.max_connections) {
+                at_capacity = true;
+            }
+        }
+
+        if (at_capacity) {
+            send_service_unavailable(client);  // Reply 503 + Retry-After: 1; local client closes on continue
+            continue;
         }
 
         try {
@@ -102,44 +136,49 @@ void Server::run() {
             continue;  // Client already disconnected before we could configure it; move to next client
         }
 
+        // Register active FD and increment active_tasks_ atomically under mtx_ before submit()
+        const int client_fd = client.fd();
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (stopped_.load()) {
+                break;  // Guarantees stop() either sees client_fd in open_fds_ or we exit here
+            }
+            open_fds_.insert(client_fd);
+            ++active_tasks_;
+        }
+
         // std::function requires copyable captures; wrap move-only Socket on heap via shared_ptr
         auto sock = std::make_shared<Socket>(std::move(client));
-
-        // Increment BEFORE submit() so fast or inline tasks (InlineExecutor) never underflow active_tasks_
-        {
-            std::lock_guard<std::mutex> lock(mtx_);  // Lock counter before modifying
-            ++active_tasks_;                         // Register new in-flight worker task for ~Server()
-        }
 
         // Hand off connection to POOL thread pool; lambda captures 'this' and copies lightweight shared_ptr
         const bool accepted = executor_.submit([this, sock]() {
             serve_connection(sock);  // Run HTTP request/response loop on worker thread
         });
 
-        // Backpressure: if POOL queue is full, undo counter and reject client with 503 Service Unavailable
+        // Backpressure: if POOL queue is full, send 503, untrack & close FD under mtx_, and notify
         if (!accepted) {
+            send_service_unavailable(*sock);
             {
-                std::lock_guard<std::mutex> lock(mtx_);  // Lock counter to roll back increment
-                --active_tasks_;                         // Decrement since no worker task will run
-            }                                            // Unlock before notify_all() to avoid wake-and-block
-            cv_.notify_all();                            // Wake ~Server() if it is waiting on active_tasks_ == 0
-
-            try {
-                http::Response busy = http::Response::error(503, "server busy");  // Build 503 error response
-                busy.headers.push_back({"Retry-After", "1"});                     // Tell client to retry after 1s
-                send_all(*sock, http::serialize(busy, false));                    // Send 503 with Connection: close
-            } catch (const std::system_error&) {
-                // Ignore write errors if client disconnected before receiving 503
-            }
+                std::lock_guard<std::mutex> lock(mtx_);
+                if (sock->fd() != -1) {
+                    open_fds_.erase(sock->fd());
+                }
+                --active_tasks_;
+                Socket closing = std::move(*sock);  // Destroyed before lock -> ::close(fd) runs inside mtx_
+            }                                       // Unlock before notify_all() to avoid wake-and-block
+            cv_.notify_all();                       // Wake ~Server() if it is waiting on active_tasks_ == 0
         }
     }
 }
 
 void Server::serve_connection(std::shared_ptr<Socket> sock) {
-    TaskGuard guard{*this};  // RAII guard: guarantees active_tasks_ decrements on any exit path
+    // Take sole ownership of the Socket into a stack variable (*sock becomes fd_ = -1) so no
+    // lingering std::shared_ptr copy can call ::close(fd) outside mtx_ when TaskGuard exits.
+    Socket conn = std::move(*sock);
+    TaskGuard guard{*this, conn};  // RAII guard: untracks FD, closes conn under mtx_, decrements active_tasks_
 
-    std::string buffer;      // Accumulates incoming TCP bytes until a complete HTTP request arrives
-    char chunk[4096];        // Temporary 4 KB stack buffer for each recv_some() syscall
+    std::string buffer;            // Accumulates incoming TCP bytes until a complete HTTP request arrives
+    char chunk[4096];              // Temporary 4 KB stack buffer for each recv_some() syscall
 
     while (!stopped_.load()) {
         // Parse buffered bytes FIRST (handles pipelined requests already sitting in buffer)
@@ -158,7 +197,7 @@ void Server::serve_connection(std::shared_ptr<Socket> sock) {
             // Keep connection open only if client requested keep-alive AND server is not shutting down
             const bool keep = parsed.request.keep_alive() && !stopped_.load();
             try {
-                send_all(*sock, http::serialize(response, keep));  // Transmit full HTTP response to client
+                send_all(conn, http::serialize(response, keep));  // Transmit full HTTP response to client
             } catch (const std::system_error&) {
                 break;  // Client closed socket mid-response (EPIPE/ECONNRESET); exit loop cleanly
             }
@@ -174,7 +213,7 @@ void Server::serve_connection(std::shared_ptr<Socket> sock) {
             try {
                 http::Response err = http::Response::error(
                     parsed.error_status, parsed.error_message);  // Build 400/413/431 error from parser
-                send_all(*sock, http::serialize(err, false));    // Send error with Connection: close
+                send_all(conn, http::serialize(err, false));     // Send error with Connection: close
             } catch (const std::system_error&) {
                 // Ignore write errors if client already disconnected
             }
@@ -184,7 +223,7 @@ void Server::serve_connection(std::shared_ptr<Socket> sock) {
         // ParseStatus::need_more -> wait for more bytes from the TCP stream
         std::size_t n = 0;
         try {
-            n = recv_some(*sock, chunk);  // Blocks until >= 1 byte arrives, EOF, or SO_RCVTIMEO expires
+            n = recv_some(conn, chunk);  // Blocks until >= 1 byte arrives, EOF, or SO_RCVTIMEO expires
         } catch (const std::system_error& e) {
             if (e.code() == std::errc::resource_unavailable_try_again ||
                 e.code() == std::errc::operation_would_block ||
@@ -195,7 +234,7 @@ void Server::serve_connection(std::shared_ptr<Socket> sock) {
         }
 
         if (n == 0) {
-            break;  // Peer closed connection cleanly (TCP FIN / EOF)
+            break;  // Peer closed connection cleanly (TCP FIN / EOF) or stop() called ::shutdown(SHUT_RD)
         }
         buffer.append(chunk, n);  // Append newly arrived bytes and loop back to parse_request()
     }
