@@ -16,12 +16,11 @@ namespace {
 class MemoryStore final : public Store {
 public:
     Row add(Chunk chunk) override {
-        if (id_to_row_.contains(chunk.id)) {
+        const auto row = static_cast<Row>(chunks_.size());
+        auto [it, inserted] = id_to_row_.try_emplace(chunk.id, row);
+        if (!inserted) {
             throw AlreadyExists("Chunk already exists: " + chunk.id);
         }
-
-        const auto row = static_cast<Row>(chunks_.size());
-        auto [it, inserted] = id_to_row_.emplace(chunk.id, row);
         try {
             chunks_.push_back(std::move(chunk));
         } catch (...) {
