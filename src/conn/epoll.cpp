@@ -128,8 +128,10 @@ std::vector<std::pair<std::uint32_t, std::uint64_t>> Epoll::wait(std::chrono::mi
     std::vector<std::pair<std::uint32_t, std::uint64_t>> out;
     out.reserve(static_cast<std::size_t>(ready));
     for (int i = 0; i < ready; ++i) {
-        out.emplace_back(events[static_cast<std::size_t>(i)].events,
-                         events[static_cast<std::size_t>(i)].data.u64);
+        const auto& ev = events[static_cast<std::size_t>(i)];
+        const std::uint32_t ev_events = ev.events;
+        const std::uint64_t ev_tag = ev.data.u64;
+        out.emplace_back(ev_events, ev_tag);
     }
     return out;
 }
