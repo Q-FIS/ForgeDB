@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <optional>
 
 namespace forge {
 
@@ -53,6 +54,13 @@ void send_all(const Socket& socket, std::string_view data);
 /// One recv into `buffer`. Returns the number of bytes received, or 0 when
 /// the other side closed the connection. Retries on EINTR.
 std::size_t recv_some(const Socket& socket, std::span<char> buffer);
+
+/// Sets O_NONBLOCK on an existing Socket via fcntl(F_GETFL / F_SETFL).
+void set_nonblocking(const Socket& socket);
+
+/// Non-blocking read: returns bytes read (> 0), 0 on clean EOF,
+/// or std::nullopt on EAGAIN/EWOULDBLOCK.
+std::optional<std::size_t> try_recv(const Socket& socket, std::span<char> buffer);
 
 // All of these throw std::system_error when a system call fails.
 

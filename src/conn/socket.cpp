@@ -13,6 +13,8 @@
 #include <netdb.h>      // addrinfo, ::getaddrinfo, ::freeaddrinfo, ::gai_strerror
 #include <string_view>  // Provides std::string_view, a lightweight, read-only view pairing a const char* pointer and byte length without copying strings.
 #include <span>         // rovides std::span<char>, a lightweight, writable view pairing a char* buffer pointer and its capacity so pointer and size can never get out of sync.
+#include <fcntl.h>      // ::fcntl, F_GETFL, F_SETFL, O_NONBLOCK
+#include <optional>     // std::optional, std::nullopt
 
 // Did not included iostream, since it has lot of libraries which are unnesessary for our program.
 
@@ -262,6 +264,50 @@ std::size_t recv_some(const Socket& socket, std::span<char> buffer) {
         }
 
         // 4. Real error: forge::check throws std::system_error with the errno message.
+        forge::check(received, "recv");
+    }
+}
+
+
+// fcntl(F_GETFL) + fcntl(F_SETFL, flags | O_NONBLOCK)
+    // * Read existing flags: Queries the socket's current file status flags via F_GETFL so we don't accidentally overwrite other active flags.
+    // * Enable non-blocking mode: Sets the O_NONBLOCK bit via F_SETFL so syscalls (accept, recv, send) return immediately with EAGAIN instead of sleeping when not ready.
+
+void set_nonblocking(const Socket& socket) {
+    // 1. Fetch the current file status flags stored on the kernel's open file description.
+    int flags = forge::check(::fcntl(socket.fd(), F_GETFL, 0), "fcntl(F_GETFL)");
+
+    // 2. Bitwise-OR O_NONBLOCK into the existing flags and write them back; throws std::system_error if fcntl fails.
+    forge::check(::fcntl(socket.fd(), F_SETFL, flags | O_NONBLOCK), "fcntl(F_SETFL)");
+}
+
+
+// Non-blocking recv + EAGAIN/EWOULDBLOCK handling + EOF + EINTR retry
+    // * Read without blocking: Calls ::recv() on a non-blocking socket to drain bytes currently sitting in the kernel receive buffer.
+    // * Distinguish empty buffer from EOF: Returns > 0 when bytes were read, 0 when the peer closed the connection (TCP FIN), and std::nullopt when no bytes are ready yet (EAGAIN / EWOULDBLOCK).
+    // * Handle signals and errors: Retries automatically on EINTR and throws std::system_error via forge::check() only on genuine socket failures.
+
+std::optional<std::size_t> try_recv(const Socket& socket, std::span<char> buffer) {
+    while (true) {
+        // 1. Attempt to read up to buffer.size() bytes immediately without putting the thread to sleep.
+        ssize_t received = ::recv(socket.fd(), buffer.data(), buffer.size(), 0);
+
+        // 2. Success: returns > 0 (bytes copied into buffer) or 0 (clean peer disconnect / EOF).
+        if (received >= 0) {
+            return static_cast<std::size_t>(received);
+        }
+
+        // 3. False alarm: an OS signal interrupted ::recv() before any bytes were read; retry immediately.
+        if (errno == EINTR) {
+            continue;
+        }
+
+        // 4. Normal non-blocking outcome: receive buffer is currently empty; return std::nullopt so the event loop waits for the next EPOLLIN.
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return std::nullopt;
+        }
+
+        // 5. Real network error (e.g., ECONNRESET): forge::check throws std::system_error with the errno details.
         forge::check(received, "recv");
     }
 }
