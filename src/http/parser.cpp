@@ -71,13 +71,20 @@ namespace forge::http{
     }
     
     // Parses ONE request from the start of `input`. Never touches a socket.
-    ParseResult parse_request(std::string_view input,const Limits& /*limits*/) { 
+    ParseResult parse_request(std::string_view input,const Limits& limits) { 
         
         // 1. Find the end of the headers.
         std::size_t header_end = input.find("\r\n\r\n");
         
-        if(header_end == std::string_view::npos)
+        if (header_end == std::string_view::npos) {
+            if (input.size() > limits.max_header_bytes)
+                return {ParseStatus::error, 0, {}, 431, "headers too large"};
             return {ParseStatus::need_more, 0, {}, 0, ""};
+        }
+
+        if (header_end + 4 > limits.max_header_bytes)
+            return {ParseStatus::error, 0, {}, 431, "headers too large"};
+
        
         // From here on we only look inside head, so we never read past the headers.
         std::string_view head = input.substr(0,header_end);
@@ -108,7 +115,13 @@ namespace forge::http{
 
         if(target.empty() || target[0] != '/')
             return {ParseStatus::error, 0, {}, 400, "bad target"};
-        
+
+        for (char c : target) {
+            auto u = static_cast<unsigned char>(c);
+            if (u <= 0x20 || u == 0x7f)
+                return {ParseStatus::error, 0, {}, 400, "bad target"};
+        }
+
         if(version != "HTTP/1.1" && version != "HTTP/1.0")
             return {ParseStatus::error, 0, {}, 400, "bad HTTP version"};
         
@@ -144,6 +157,11 @@ namespace forge::http{
                 
                 while(!val.empty() && (val.back() == ' ' || val.back() == '\t'))
                     val.remove_suffix(1);
+                
+                for (char c : val) {
+                    if (c == '\r' || c == '\n' || c == '\0')
+                        return {ParseStatus::error, 0, {}, 400, "bad header value"};
+                }
 
                 req.headers.push_back(Header{std::string(name), std::string(val)});
 
@@ -156,9 +174,13 @@ namespace forge::http{
 
         // 4. Content-Length. No header = no body.
         std::size_t content_length = 0;
+        bool has_content_length = false;
 
         for(const auto& h : req.headers){
            
+            if (ascii_iequals(h.name, "Transfer-Encoding"))
+                return {ParseStatus::error, 0, {}, 501, "Transfer-Encoding not implemented"};
+
             if(!ascii_iequals(h.name, "Content-Length"))
                 continue;
             
@@ -166,7 +188,7 @@ namespace forge::http{
                 return {ParseStatus::error, 0, {}, 400, "Content-Length is empty"};
                 
             std::size_t parsed = 0;
-
+            
             // Digits only, because std::stoul would accept "-5" or "5abc".
             for(char c : h.value){
                 if( c < '0' || c > '9')
@@ -176,13 +198,20 @@ namespace forge::http{
                 
                 // Overflow guard: same as parsed*10 + digit <= max, but the check itself cannot overflow.
                 if(parsed > (std::numeric_limits<std::size_t>::max() - digit)/10)
-                    return {ParseStatus::error, 0, {}, 400, "Content-Length is too large"};
+                    return {ParseStatus::error, 0, {}, 413, "Content-Length is too large"};
                 parsed = parsed * 10 + digit; 
 
             }
-        
+            if (has_content_length && parsed != content_length)
+                return {ParseStatus::error, 0, {}, 400, "conflicting Content-Length"};
+
+            has_content_length = true;
             content_length = parsed;
+
         }
+
+        if (content_length > limits.max_body_bytes)
+            return {ParseStatus::error, 0, {}, 413, "body too large"};
 
         // 5. Body. body_start <= input.size() here, so the subtraction below cannot wrap around.
         std::size_t body_start = header_end + 4;
