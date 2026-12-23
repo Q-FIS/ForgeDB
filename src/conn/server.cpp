@@ -4,8 +4,10 @@
 #include <sys/time.h>
 
 #include <cerrno>
+#include <chrono>
 #include <exception>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include "forge/check.hpp"
@@ -57,15 +59,15 @@ struct Server::TaskGuard {
     Socket& conn;    // Sole Socket owner for this client connection
 
     ~TaskGuard() {
+        std::lock_guard<std::mutex> lock(server.mtx_);  // Keep lock held through close() and notify_all()
+        if (conn.fd() != -1) {
+            server.open_fds_.erase(conn.fd());          // 1. Remove FD from active set FIRST
+        }
         {
-            std::lock_guard<std::mutex> lock(server.mtx_);  // Lock before modifying open_fds_ and closing FD
-            if (conn.fd() != -1) {
-                server.open_fds_.erase(conn.fd());          // 1. Remove FD from active set FIRST
-            }
-            --server.active_tasks_;                         // 2. Decrement worker task counter
-            Socket closing = std::move(conn);               // 3. Destroyed before lock -> ::close(fd) runs inside mtx_
-        }                                                   // Unlock mutex before notifying to avoid wake-and-block
-        server.cv_.notify_all();                            // Wake ~Server() if it is waiting for active_tasks_ == 0
+            Socket closing = std::move(conn);           // 2. Destroyed immediately -> ::close(fd) runs inside mtx_
+        }
+        --server.active_tasks_;                         // 3. Decrement worker task counter
+        server.cv_.notify_all();                        // 4. Wake ~Server() while still holding mtx_ so cv_ cannot be destroyed first
     }
 };
 
@@ -106,11 +108,19 @@ void Server::run() {
         Socket client;
         try {
             client = accept_client(listener_);  // Block in ::accept() until a client connects (CONN-1)
-        } catch (const std::system_error&) {
+        } catch (const std::system_error& e) {
             if (stopped_.load()) {
                 break;  // ::accept() woke up because stop() called ::shutdown(); exit cleanly
             }
-            throw;  // Re-throw genuine OS/network errors (e.g., EMFILE, ENOBUFS)
+            const int err = e.code().value();
+            if (err == ECONNABORTED || err == EPROTO) {
+                continue;  // Client gave up before we accepted it
+            }
+            if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;  // Out of resources for a moment; back off and retry
+            }
+            throw;  // Real bug (e.g., EBADF, EINVAL)
         }
 
         // Enforce hard cap on concurrent open connections
@@ -151,22 +161,31 @@ void Server::run() {
         auto sock = std::make_shared<Socket>(std::move(client));
 
         // Hand off connection to POOL thread pool; lambda captures 'this' and copies lightweight shared_ptr
-        const bool accepted = executor_.submit([this, sock]() {
-            serve_connection(sock);  // Run HTTP request/response loop on worker thread
-        });
+        bool accepted = false;
+        try {
+            accepted = executor_.submit([this, sock]() {
+                try {
+                    serve_connection(sock);  // Run HTTP request/response loop on worker thread
+                } catch (...) {
+                    // Nothing may escape a pool thread (would call std::terminate)
+                }
+            });
+        } catch (...) {
+            accepted = false;  // submit() failed before running the task; 503 path below rolls back active_tasks_
+        }
 
         // Backpressure: if POOL queue is full, send 503, untrack & close FD under mtx_, and notify
         if (!accepted) {
             send_service_unavailable(*sock);
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (sock->fd() != -1) {
+                open_fds_.erase(sock->fd());
+            }
             {
-                std::lock_guard<std::mutex> lock(mtx_);
-                if (sock->fd() != -1) {
-                    open_fds_.erase(sock->fd());
-                }
-                --active_tasks_;
-                Socket closing = std::move(*sock);  // Destroyed before lock -> ::close(fd) runs inside mtx_
-            }                                       // Unlock before notify_all() to avoid wake-and-block
-            cv_.notify_all();                       // Wake ~Server() if it is waiting on active_tasks_ == 0
+                Socket closing = std::move(*sock);  // Destroyed immediately -> ::close(fd) runs inside mtx_
+            }
+            --active_tasks_;
+            cv_.notify_all();                       // Keep lock held across notify_all() so ~Server() cannot destroy cv_ first
         }
     }
 }
@@ -224,13 +243,8 @@ void Server::serve_connection(std::shared_ptr<Socket> sock) {
         std::size_t n = 0;
         try {
             n = recv_some(conn, chunk);  // Blocks until >= 1 byte arrives, EOF, or SO_RCVTIMEO expires
-        } catch (const std::system_error& e) {
-            if (e.code() == std::errc::resource_unavailable_try_again ||
-                e.code() == std::errc::operation_would_block ||
-                e.code() == std::errc::connection_reset) {
-                break;  // Idle timeout (SO_RCVTIMEO -> EAGAIN) or abrupt peer reset; close cleanly
-            }
-            throw;  // Re-throw unexpected OS errors
+        } catch (const std::system_error&) {
+            break;  // Idle timeout (EAGAIN), reset, or any other socket error: close this connection only
         }
 
         if (n == 0) {
