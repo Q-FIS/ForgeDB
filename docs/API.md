@@ -139,3 +139,13 @@ forge_chunks 1520
 - Bodies use `Content-Length`. `Transfer-Encoding` is not supported (501).
 - Requests may be pipelined: several sent at once, answered in order.
 - A connection silent for `--idle-timeout-ms` (default 10 s) is closed.
+
+## Authentication
+
+When ForgeDB is started with `--api-keys FILE`, API-key
+authentication is enabled.
+
+Send the API key using the HTTP Bearer authorization scheme:
+
+```http
+Authorization: Bearer YOUR_API_KEY

@@ -2,13 +2,21 @@
 #include "forge/security.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <mutex>
+#include <string>
+#include <string_view>
 
 namespace forge {
 
-RateLimiter::RateLimiter(double rate_per_second, double burst)
+RateLimiter::RateLimiter(
+    double rate_per_second,
+    double burst
+)
     : rate_(rate_per_second),
-      burst_(burst) {
-
+      burst_(burst)
+{
     if (!(rate_ > 0.0) || !(burst_ >= 1.0)) {
         throw std::invalid_argument(
             "rate_per_second must be positive and burst must be at least 1"
@@ -18,8 +26,10 @@ RateLimiter::RateLimiter(double rate_per_second, double burst)
 
 
 // Allows a request if at least one token is available.
-bool RateLimiter::allow(std::string_view key, Clock::time_point now) {
-
+bool RateLimiter::allow(
+    std::string_view key,
+    Clock::time_point now
+) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     auto it = buckets_.find(key);
@@ -38,7 +48,6 @@ bool RateLimiter::allow(std::string_view key, Clock::time_point now) {
 
     // Lazy token refill.
     if (now > bucket.last_refill) {
-
         auto elapsed = now - bucket.last_refill;
 
         double elapsed_seconds =
@@ -52,7 +61,7 @@ bool RateLimiter::allow(std::string_view key, Clock::time_point now) {
         bucket.last_refill = now;
     }
 
-    // Update the last-seen timestamp.
+    // Update last-seen time.
     bucket.last_seen = now;
 
     // Consume one token if available.
@@ -72,7 +81,6 @@ RateLimiter::retry_after(
     std::string_view key,
     Clock::time_point now
 ) const {
-
     std::lock_guard<std::mutex> lock(mutex_);
 
     auto it = buckets_.find(key);
@@ -84,12 +92,11 @@ RateLimiter::retry_after(
 
     const Bucket& bucket = it->second;
 
-    // Work on a local copy to preserve const behaviour.
+    // Work on a local copy.
     double tokens = bucket.tokens;
 
     // Calculate effective tokens at the supplied time.
     if (now > bucket.last_refill) {
-
         auto elapsed = now - bucket.last_refill;
 
         double elapsed_seconds =
@@ -106,7 +113,7 @@ RateLimiter::retry_after(
         return Clock::duration::zero();
     }
 
-    // Calculate the time needed to obtain one token.
+    // Calculate time needed to obtain one token.
     double seconds_needed = (1.0 - tokens) / rate_;
 
     return std::chrono::ceil<Clock::duration>(
@@ -120,13 +127,11 @@ void RateLimiter::forget_idle(
     Clock::time_point now,
     Clock::duration idle
 ) {
-
     std::lock_guard<std::mutex> lock(mutex_);
 
     auto it = buckets_.begin();
 
     while (it != buckets_.end()) {
-
         bool old_enough =
             now >= it->second.last_seen &&
             now - it->second.last_seen >= idle;
@@ -142,7 +147,6 @@ void RateLimiter::forget_idle(
 
 // Returns the number of currently tracked keys.
 std::size_t RateLimiter::tracked_keys() const {
-
     std::lock_guard<std::mutex> lock(mutex_);
 
     return buckets_.size();
@@ -154,7 +158,6 @@ bool constant_time_equals(
     std::string_view a,
     std::string_view b
 ) {
-
     // Length is not secret.
     if (a.size() != b.size()) {
         return false;
@@ -164,7 +167,6 @@ bool constant_time_equals(
 
     // Examine every byte, regardless of mismatches.
     for (std::size_t i = 0; i < a.size(); ++i) {
-
         unsigned char ca =
             static_cast<unsigned char>(a[i]);
 
@@ -174,7 +176,7 @@ bool constant_time_equals(
         difference |= static_cast<unsigned char>(ca ^ cb);
     }
 
-    // Check the accumulated result only after the loop.
+    // Check accumulated result only after the loop.
     return difference == 0;
 }
 
