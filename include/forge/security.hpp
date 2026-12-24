@@ -5,6 +5,10 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <stdexcept>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -44,8 +48,20 @@ public:
     std::size_t tracked_keys() const;
 
 private:
-    // SEC-1: your members go here, e.g. a mutex and a map from key to
-    // {tokens, last refill time, last seen}.
+    private:
+
+    struct Bucket {
+        double tokens;
+        Clock::time_point last_refill;
+        Clock::time_point last_seen;
+    };
+
+    double rate_;
+    double burst_;
+
+    mutable std::mutex mutex_;
+
+    std::map<std::string, Bucket, std::less<>> buckets_;
 };
 
 /// Compares two secrets in a time that depends only on their lengths, never
