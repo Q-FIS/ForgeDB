@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <set>
 
 #include "forge/executor.hpp"
 #include "forge/http.hpp"
@@ -68,6 +69,7 @@ private:
     std::mutex mtx_;                     // Protects active_tasks_ during counter updates
     std::condition_variable cv_;         // Wakes ~Server() once active_tasks_ drops to 0
     std::size_t active_tasks_{0};        // Number of client worker tasks currently running
+    std::set<int> open_fds_;             // Active client FDs; used by stop() to wake blocked recv() calls
 };
 
 }  // namespace forge
