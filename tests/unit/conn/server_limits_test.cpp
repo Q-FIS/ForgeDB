@@ -151,3 +151,39 @@ TEST(ServerLimitsTest, StopWakesIdleKeepAliveWorkersInUnderOneSecond) {
 
     EXPECT_LT(elapsed, 1000ms) << "Server took too long to stop with an idle keep-alive connection";
 }
+
+TEST(ServerLimitsTest, StopDoesNotHangWhenClientStopsReadingLargeResponse) {
+    SpawnExecutor exec;
+    ServerOptions opts;
+    opts.port = 0;
+    opts.idle_timeout = std::chrono::milliseconds{5'000};
+
+    // Build a body large enough to fill loopback send/recv buffers and block in send_all()
+    const std::string big_body(16 * 1024 * 1024, 'x');
+    Server server(
+        opts,
+        [&big_body](const http::Request&) {
+            http::Response resp;
+            resp.status = 200;
+            resp.body = big_body;
+            return resp;
+        },
+        exec);
+
+    std::thread server_thread([&server]() { server.run(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // Client sends GET and intentionally never reads the response
+    Socket client = connect_tcp("127.0.0.1", server.port());
+    send_all(client, "GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    server.stop();
+    if (server_thread.joinable()) {
+        server_thread.join();
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+
+    EXPECT_LT(elapsed, std::chrono::seconds{3});
+}

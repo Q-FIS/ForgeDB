@@ -82,7 +82,13 @@ Server::~Server() {
     stop();  // Ensure listener is shut down even if caller forgot to call stop()
 
     std::unique_lock<std::mutex> lock(mtx_);                // Acquire mutex required by condition_variable::wait
-    cv_.wait(lock, [this] { return active_tasks_ == 0; });  // Sleep until all background worker tasks finish
+    const auto done = [this] { return active_tasks_ == 0; };
+    if (!cv_.wait_for(lock, std::chrono::milliseconds(500), done)) {
+        for (int fd : open_fds_) {
+            ::shutdown(fd, SHUT_RDWR);  // Also wakes workers blocked in ::send()
+        }
+        cv_.wait(lock, done);
+    }
 }
 
 std::uint16_t Server::port() const {
