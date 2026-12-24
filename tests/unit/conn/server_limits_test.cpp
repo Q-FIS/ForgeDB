@@ -160,7 +160,7 @@ TEST(ServerLimitsTest, StopDoesNotHangWhenClientStopsReadingLargeResponse) {
 
     // Build a body large enough to fill loopback send/recv buffers and block in send_all()
     const std::string big_body(16 * 1024 * 1024, 'x');
-    Server server(
+    auto server = std::make_unique<Server>(
         opts,
         [&big_body](const http::Request&) {
             http::Response resp;
@@ -170,19 +170,20 @@ TEST(ServerLimitsTest, StopDoesNotHangWhenClientStopsReadingLargeResponse) {
         },
         exec);
 
-    std::thread server_thread([&server]() { server.run(); });
+    std::thread server_thread([&server]() { server->run(); });
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
     // Client sends GET and intentionally never reads the response
-    Socket client = connect_tcp("127.0.0.1", server.port());
+    Socket client = connect_tcp("127.0.0.1", server->port());
     send_all(client, "GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
     const auto t0 = std::chrono::steady_clock::now();
-    server.stop();
+    server->stop();
     if (server_thread.joinable()) {
         server_thread.join();
     }
+    server.reset();  // ~Server() must finish while the client is still connected
     const auto elapsed = std::chrono::steady_clock::now() - t0;
 
     EXPECT_LT(elapsed, std::chrono::seconds{3});
