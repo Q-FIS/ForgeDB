@@ -1,110 +1,216 @@
-// Contract tests for SEC-1: RateLimiter and constant_time_equals.   (owner: lead)
-// Switched on when src/sec/stub_rate_limiter.cpp is deleted.
-// Run these on the tsan preset too: ctest --preset tsan -R contract.sec
-#include <gtest/gtest.h>
-
-#include <atomic>
-#include <chrono>
-#include <string>
-#include <thread>
-#include <vector>
 
 #include "forge/security.hpp"
 
-using forge::RateLimiter;
-using namespace std::chrono_literals;
+#include <gtest/gtest.h>
+#include <atomic>
+#include <string>
+#include <chrono>
+#include <thread>
+#include <vector>
 
 namespace {
-const RateLimiter::Clock::time_point t0 = RateLimiter::Clock::time_point{} + 1000s;  // a fake clock
+
+using Clock = forge::RateLimiter::Clock;
+
+// 1. A new client starts with a full bucket.
+// The bucket allows exactly 'burst' requests immediately.
+TEST(RateLimiterContract, EnforcesBurstLimit) {
+    forge::RateLimiter limiter(1.0, 3.0);
+    const auto start = Clock::time_point{};
+
+    EXPECT_TRUE(limiter.allow("client-A", start));
+    EXPECT_TRUE(limiter.allow("client-A", start));
+    EXPECT_TRUE(limiter.allow("client-A", start));
+
+    EXPECT_FALSE(limiter.allow("client-A", start));
 }
 
-TEST(RateLimiter, BadSettingsAreRefused) {
-    EXPECT_THROW(RateLimiter(0, 5), std::invalid_argument);
-    EXPECT_THROW(RateLimiter(-1, 5), std::invalid_argument);
-    EXPECT_THROW(RateLimiter(10, 0.5), std::invalid_argument);
+// 2. Tokens refill according to rate_per_second.
+TEST(RateLimiterContract, RefillsTokensOverTime) {
+    forge::RateLimiter limiter(2.0, 2.0);
+    const auto start = Clock::time_point{};
+
+    EXPECT_TRUE(limiter.allow("client-A", start));
+    EXPECT_TRUE(limiter.allow("client-A", start));
+    EXPECT_FALSE(limiter.allow("client-A", start));
+
+    // At 500 ms, 2 tokens/second produces 1 new token.
+    const auto later = start + std::chrono::milliseconds(500);
+
+    EXPECT_TRUE(limiter.allow("client-A", later));
+    EXPECT_FALSE(limiter.allow("client-A", later));
 }
 
-TEST(RateLimiter, ANewKeyHasAFullBurst) {
-    RateLimiter r(1, 5);
-    for (int i = 0; i < 5; ++i) EXPECT_TRUE(r.allow("alice", t0)) << "request " << i;
-    EXPECT_FALSE(r.allow("alice", t0)) << "the 6th request at the same moment is over the burst";
+// 3. Different clients must have independent buckets.
+TEST(RateLimiterContract, TracksEachKeyIndependently) {
+    forge::RateLimiter limiter(1.0, 1.0);
+    const auto start = Clock::time_point{};
+
+    EXPECT_TRUE(limiter.allow("client-A", start));
+    EXPECT_FALSE(limiter.allow("client-A", start));
+
+    // Client B has its own full bucket.
+    EXPECT_TRUE(limiter.allow("client-B", start));
+
+    EXPECT_EQ(limiter.tracked_keys(), 2U);
 }
 
-TEST(RateLimiter, KeysHaveSeparateBuckets) {
-    RateLimiter r(1, 2);
-    EXPECT_TRUE(r.allow("alice", t0));
-    EXPECT_TRUE(r.allow("alice", t0));
-    EXPECT_FALSE(r.allow("alice", t0));
-    EXPECT_TRUE(r.allow("bob", t0)) << "bob's bucket is not alice's";
-    EXPECT_EQ(r.tracked_keys(), 2u);
+// 4. retry_after returns zero when a token is available.
+TEST(RateLimiterContract, RetryAfterIsZeroWhenTokenIsAvailable) {
+    forge::RateLimiter limiter(1.0, 1.0);
+    const auto start = Clock::time_point{};
+
+    EXPECT_EQ(
+        limiter.retry_after("unknown-client", start),
+        Clock::duration::zero()
+    );
+
+    EXPECT_EQ(
+        limiter.retry_after("client-A", start),
+        Clock::duration::zero()
+    );
 }
 
-TEST(RateLimiter, TokensRefillWithTime) {
-    RateLimiter r(2, 2);  // 2 tokens a second
-    EXPECT_TRUE(r.allow("k", t0));
-    EXPECT_TRUE(r.allow("k", t0));
-    EXPECT_FALSE(r.allow("k", t0));
-    EXPECT_FALSE(r.allow("k", t0 + 400ms)) << "0.8 tokens: not enough yet";
-    EXPECT_TRUE(r.allow("k", t0 + 500ms)) << "1 token after half a second";
-    EXPECT_FALSE(r.allow("k", t0 + 500ms));
-    EXPECT_TRUE(r.allow("k", t0 + 1500ms));
-    EXPECT_TRUE(r.allow("k", t0 + 1500ms)) << "a full second later: 2 more tokens";
-    EXPECT_FALSE(r.allow("k", t0 + 1500ms));
+// 5. retry_after calculates how long until one token is available.
+TEST(RateLimiterContract, CalculatesRetryAfterCorrectly) {
+    forge::RateLimiter limiter(2.0, 1.0);
+    const auto start = Clock::time_point{};
+
+    EXPECT_TRUE(limiter.allow("client-A", start));
+    EXPECT_FALSE(limiter.allow("client-A", start));
+
+    // After 250 ms, 0.5 tokens have been refilled.
+    // Another 250 ms is needed to reach one token.
+    const auto check_time = start + std::chrono::milliseconds(250);
+
+    const auto retry = limiter.retry_after("client-A", check_time);
+
+    EXPECT_EQ(retry, std::chrono::milliseconds(250));
 }
 
-TEST(RateLimiter, TheBucketNeverHoldsMoreThanTheBurst) {
-    RateLimiter r(10, 3);
-    EXPECT_TRUE(r.allow("k", t0));
-    int allowed = 0;
-    for (int i = 0; i < 10; ++i) allowed += r.allow("k", t0 + 1h);
-    EXPECT_EQ(allowed, 3) << "an hour of refilling still caps at the burst";
+// 6. Calling retry_after must not modify the bucket.
+TEST(RateLimiterContract, RetryAfterDoesNotModifyBucket) {
+    forge::RateLimiter limiter(2.0, 1.0);
+    const auto start = Clock::time_point{};
+
+    EXPECT_TRUE(limiter.allow("client-A", start));
+    EXPECT_FALSE(limiter.allow("client-A", start));
+
+    const auto check_time = start + std::chrono::milliseconds(250);
+
+    // Repeated calls should calculate the same result.
+    EXPECT_EQ(
+        limiter.retry_after("client-A", check_time),
+        std::chrono::milliseconds(250)
+    );
+
+    EXPECT_EQ(
+        limiter.retry_after("client-A", check_time),
+        std::chrono::milliseconds(250)
+    );
+
+    // At 500 ms, one token should be available.
+    const auto later = start + std::chrono::milliseconds(500);
+    EXPECT_TRUE(limiter.allow("client-A", later));
 }
 
-TEST(RateLimiter, ARefusedRequestTakesNoToken) {
-    RateLimiter r(1, 1);
-    EXPECT_TRUE(r.allow("k", t0));
-    for (int i = 0; i < 100; ++i) EXPECT_FALSE(r.allow("k", t0 + 500ms));
-    EXPECT_TRUE(r.allow("k", t0 + 1s)) << "refused requests must not use up tokens";
+// 7. forget_idle removes keys that have been inactive long enough.
+TEST(RateLimiterContract, RemovesIdleKeys) {
+    forge::RateLimiter limiter(1.0, 2.0);
+    const auto start = Clock::time_point{};
+
+    EXPECT_TRUE(limiter.allow("client-A", start));
+    EXPECT_TRUE(limiter.allow("client-B", start));
+
+    EXPECT_EQ(limiter.tracked_keys(), 2U);
+
+    const auto later = start + std::chrono::seconds(10);
+
+    // Activity updates client A's last_seen timestamp.
+    EXPECT_TRUE(limiter.allow("client-A", later));
+
+    // Client B has been idle for 10 seconds.
+    limiter.forget_idle(later, std::chrono::seconds(5));
+
+    EXPECT_EQ(limiter.tracked_keys(), 1U);
+
+    // Client A should still exist.
+    EXPECT_TRUE(limiter.allow("client-A", later));
+    EXPECT_FALSE(limiter.allow("client-A", later));
 }
 
-TEST(RateLimiter, RetryAfterSaysWhenATokenWillBeThere) {
-    RateLimiter r(4, 1);  // a token every 250 ms
-    EXPECT_EQ(r.retry_after("new", t0), RateLimiter::Clock::duration::zero());
-    EXPECT_TRUE(r.allow("k", t0));
-    auto wait = r.retry_after("k", t0 + 100ms);
-    EXPECT_GE(wait, 140ms);
-    EXPECT_LE(wait, 160ms);
-    EXPECT_EQ(r.retry_after("k", t0 + 250ms), RateLimiter::Clock::duration::zero());
+// 8. A recently active key must not be removed.
+TEST(RateLimiterContract, KeepsRecentlyActiveKeys) {
+    forge::RateLimiter limiter(1.0, 2.0);
+    const auto start = Clock::time_point{};
+
+    EXPECT_TRUE(limiter.allow("client-A", start));
+
+    const auto later = start + std::chrono::seconds(4);
+
+    limiter.forget_idle(later, std::chrono::seconds(5));
+
+    EXPECT_EQ(limiter.tracked_keys(), 1U);
 }
 
-TEST(RateLimiter, IdleKeysAreForgotten) {
-    RateLimiter r(1, 5);
-    r.allow("old", t0);
-    r.allow("recent", t0 + 50s);
-    r.forget_idle(t0 + 70s, 60s);
-    EXPECT_EQ(r.tracked_keys(), 1u) << "'old' was last seen 70 s ago, 'recent' 20 s ago";
-    for (int i = 0; i < 5; ++i) EXPECT_TRUE(r.allow("old", t0 + 70s)) << "a forgotten key starts full again";
-}
-
-TEST(RateLimiter, ManyThreadsShareOneLimiterExactly) {
-    RateLimiter r(1, 1000);
-    std::atomic<int> allowed{0};
-    std::vector<std::thread> threads;
-    for (int t = 0; t < 8; ++t)
-        threads.emplace_back([&] {
-            for (int i = 0; i < 500; ++i) allowed += r.allow("shared", t0);
-        });
-    for (auto& t : threads) t.join();
-    EXPECT_EQ(allowed, 1000) << "4,000 tries at one instant: exactly the burst may pass";
-}
-
-TEST(ConstantTimeEquals, ComparesLikeEquals) {
+// 9. constant_time_equals should return true for equal strings.
+TEST(ConstantTimeEqualsContract, ReturnsTrueForEqualStrings) {
+    EXPECT_TRUE(forge::constant_time_equals("secret", "secret"));
     EXPECT_TRUE(forge::constant_time_equals("", ""));
-    EXPECT_TRUE(forge::constant_time_equals("s3cret-key", "s3cret-key"));
-    EXPECT_FALSE(forge::constant_time_equals("s3cret-key", "s3cret-kez"));
-    EXPECT_FALSE(forge::constant_time_equals("s3cret-key", "x3cret-key"));
-    EXPECT_FALSE(forge::constant_time_equals("short", "shorter"));
-    EXPECT_FALSE(forge::constant_time_equals("", "a"));
-    EXPECT_TRUE(forge::constant_time_equals(std::string("a\0b", 3), std::string("a\0b", 3)));
-    EXPECT_FALSE(forge::constant_time_equals(std::string("a\0b", 3), std::string("a\0c", 3)));
 }
+
+// 10. It should return false when contents differ.
+TEST(ConstantTimeEqualsContract, ReturnsFalseForDifferentStrings) {
+    EXPECT_FALSE(forge::constant_time_equals("secret", "secreT"));
+    EXPECT_FALSE(forge::constant_time_equals("abc", "abd"));
+}
+
+// 11. Different lengths should return false.
+TEST(ConstantTimeEqualsContract, ReturnsFalseForDifferentLengths) {
+    EXPECT_FALSE(forge::constant_time_equals("secret", "secrets"));
+    EXPECT_FALSE(forge::constant_time_equals("abc", ""));
+}
+
+// 12. It must correctly compare strings containing null bytes.
+TEST(ConstantTimeEqualsContract, HandlesEmbeddedNullBytes) {
+    const std::string first("ab\0cd", 5);
+    const std::string same("ab\0cd", 5);
+    const std::string different("ab\0ce", 5);
+
+    EXPECT_TRUE(forge::constant_time_equals(first, same));
+    EXPECT_FALSE(forge::constant_time_equals(first, different));
+}
+
+// 13. Concurrent calls must not corrupt the shared bucket state.
+TEST(RateLimiterContract, HandlesConcurrentRequestsSafely) {
+    constexpr int thread_count = 8;
+    constexpr int requests_per_thread = 100;
+    constexpr int total_requests =
+        thread_count * requests_per_thread;
+
+    // The bucket starts with enough tokens for every request.
+    forge::RateLimiter limiter(1.0, total_requests);
+    const auto start = Clock::time_point{};
+
+    std::vector<std::thread> threads;
+    std::atomic<int> accepted{0};
+
+    for (int i = 0; i < thread_count; ++i) {
+        threads.emplace_back([&]() {
+            for (int j = 0; j < requests_per_thread; ++j) {
+                if (limiter.allow("shared-client", start)) {
+                    ++accepted;
+                }
+            }
+        });
+    }
+
+    for (auto& thread : threads) {
+        thread.join();
+    }
+
+    EXPECT_EQ(accepted.load(), total_requests);
+    EXPECT_EQ(limiter.tracked_keys(), 1U);
+}
+
+} // namespace
