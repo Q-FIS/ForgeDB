@@ -1,3 +1,4 @@
+
 name: CI
 
 on:
@@ -12,14 +13,60 @@ jobs:
       fail-fast: false
       matrix:
         preset: [debug, tsan]   # debug = AddressSanitizer + UBSan, tsan = ThreadSanitizer
+
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install OpenSSL development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev
+
+      - name: Generate temporary TLS test certificates
+        run: |
+          mkdir -p certs
+
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout certs/test-ca-key.pem \
+            -out certs/test-ca.pem \
+            -days 365 \
+            -subj "/CN=ForgeDB Test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+          openssl req -new -newkey rsa:2048 -nodes \
+            -keyout certs/server-key.pem \
+            -out certs/server.csr \
+            -subj "/CN=localhost"
+
+          cat > certs/server-ext.cnf <<'EOF'
+          basicConstraints=critical,CA:FALSE
+          keyUsage=critical,digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          subjectAltName=DNS:localhost,IP:127.0.0.1
+          EOF
+
+          openssl x509 -req \
+            -in certs/server.csr \
+            -CA certs/test-ca.pem \
+            -CAkey certs/test-ca-key.pem \
+            -CAcreateserial \
+            -out certs/server-cert.pem \
+            -days 365 \
+            -sha256 \
+            -extfile certs/server-ext.cnf
+
+          rm certs/server.csr certs/server-ext.cnf
+
       - name: Let ThreadSanitizer run on this kernel
         if: matrix.preset == 'tsan'
         run: sudo sysctl vm.mmap_rnd_bits=28
+
       - name: Configure
         run: cmake --preset ${{ matrix.preset }}
+
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }} -j 4
+
       - name: Test
         run: ctest --preset ${{ matrix.preset }}

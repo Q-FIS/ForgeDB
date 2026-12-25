@@ -10,3 +10,6 @@ perf.data*
 *.pcap
 *.pcapng
 forge-data/
+# SEC-3 private TLS keys
+certs/server-key.pem
+certs/test-ca-key.pem
