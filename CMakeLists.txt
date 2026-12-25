@@ -110,3 +110,12 @@ if(FORGE_FUZZ)
     target_link_libraries(fuzz_${name} PRIVATE forge_core)
   endforeach()
 endif()
+
+find_package(OpenSSL REQUIRED)
+
+target_link_libraries(forge_core PUBLIC
+    Threads::Threads
+    nlohmann_json::nlohmann_json
+    OpenSSL::SSL
+    OpenSSL::Crypto
+)
