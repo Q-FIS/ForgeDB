@@ -1,4 +1,3 @@
-
 # ForgeDB: a small search database, built from scratch by the Core CS wing.
 #
 #   cmake --preset debug             # configure (the first time downloads GoogleTest and JSON)
@@ -23,10 +22,6 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 find_package(Threads REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-# SEC-4: Linux process sandboxing dependency
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LIBSECCOMP REQUIRED IMPORTED_TARGET libseccomp)
-
 # Downloaded automatically the first time you configure.
 include(FetchContent)
 FetchContent_Declare(googletest
@@ -45,13 +40,7 @@ include(GoogleTest)
 file(GLOB_RECURSE FORGE_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
 add_library(forge_core STATIC ${FORGE_SOURCES})
 target_include_directories(forge_core PUBLIC include)
-target_link_libraries(forge_core
-  PUBLIC
-    Threads::Threads
-    nlohmann_json::nlohmann_json
-  PRIVATE
-    PkgConfig::LIBSECCOMP
-)
+target_link_libraries(forge_core PUBLIC Threads::Threads nlohmann_json::nlohmann_json)
 
 # ---- The programs ----------------------------------------------------------
 add_executable(forgedb apps/forgedb.cpp)        # the server       (APP)
@@ -91,12 +80,6 @@ foreach(dir ${UNIT_DIRS})
       add_executable(unit_${component} ${unit_sources})
       target_include_directories(unit_${component} PRIVATE tests)
       target_link_libraries(unit_${component} PRIVATE forge_core GTest::gtest_main)
-
-      # SEC-4: SEC unit tests directly use libseccomp APIs.
-      if(component STREQUAL "sec")
-        target_link_libraries(unit_${component} PRIVATE PkgConfig::LIBSECCOMP)
-      endif()
-
       gtest_discover_tests(unit_${component} TEST_PREFIX unit.${component}.
                            DISCOVERY_TIMEOUT 30 PROPERTIES TIMEOUT 120)
     endif()
