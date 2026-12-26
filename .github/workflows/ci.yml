@@ -4,69 +4,51 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches:
+      - main
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04
+
     strategy:
       fail-fast: false
       matrix:
-        preset: [debug, tsan]   # debug = AddressSanitizer + UBSan, tsan = ThreadSanitizer
+        preset:
+          - debug
+          - tsan
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Install OpenSSL development libraries
+      - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libssl-dev \
+            libseccomp-dev
 
-      - name: Generate temporary TLS test certificates
+      - name: Verify dependencies
         run: |
-          mkdir -p certs
+          pkg-config --modversion libseccomp
+          pkg-config --modversion openssl
 
-          openssl req -x509 -newkey rsa:2048 -nodes \
-            -keyout certs/test-ca-key.pem \
-            -out certs/test-ca.pem \
-            -days 365 \
-            -subj "/CN=ForgeDB Test CA" \
-            -addext "basicConstraints=critical,CA:TRUE" \
-            -addext "keyUsage=critical,keyCertSign,cRLSign"
-
-          openssl req -new -newkey rsa:2048 -nodes \
-            -keyout certs/server-key.pem \
-            -out certs/server.csr \
-            -subj "/CN=localhost"
-
-          cat > certs/server-ext.cnf <<'EOF'
-          basicConstraints=critical,CA:FALSE
-          keyUsage=critical,digitalSignature,keyEncipherment
-          extendedKeyUsage=serverAuth
-          subjectAltName=DNS:localhost,IP:127.0.0.1
-          EOF
-
-          openssl x509 -req \
-            -in certs/server.csr \
-            -CA certs/test-ca.pem \
-            -CAkey certs/test-ca-key.pem \
-            -CAcreateserial \
-            -out certs/server-cert.pem \
-            -days 365 \
-            -sha256 \
-            -extfile certs/server-ext.cnf
-
-          rm certs/server.csr certs/server-ext.cnf
-
-      - name: Let ThreadSanitizer run on this kernel
-        if: matrix.preset == 'tsan'
-        run: sudo sysctl vm.mmap_rnd_bits=28
-
-      - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
+      - name: Configure CMake
+        run: |
+          cmake --preset ${{ matrix.preset }}
 
       - name: Build
-        run: cmake --build --preset ${{ matrix.preset }} -j 4
+        run: |
+          cmake --build --preset ${{ matrix.preset }} -j2
 
-      - name: Test
-        run: ctest --preset ${{ matrix.preset }}
+      - name: Run tests
+        run: |
+          ctest --preset ${{ matrix.preset }} --output-on-failure
