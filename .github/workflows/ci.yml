@@ -12,21 +12,18 @@ permissions:
 
 jobs:
   build-and-test:
-    name: Build and Test (${{ matrix.preset }})
     runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false
       matrix:
-        preset:
-          - debug
-          - tsan
+        preset: [debug, tsan]
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -37,40 +34,25 @@ jobs:
             libssl-dev \
             libseccomp-dev
 
-      - name: Verify dependencies
+      - name: Check dependencies
         run: |
-          echo "=== Compiler ==="
-          g++ --version
-
-          echo "=== CMake ==="
           cmake --version
-
-          echo "=== OpenSSL ==="
-          openssl version -a
+          g++ --version
+          openssl version
           pkg-config --modversion openssl
-
-          echo "=== libseccomp ==="
           pkg-config --modversion libseccomp
 
-      - name: Configure CMake
+      - name: Configure
         run: cmake --preset ${{ matrix.preset }}
 
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }} -j2
 
-      - name: Debug TLS test environment
-        if: always()
+      - name: Run TLS unit tests
+        working-directory: ${{ github.workspace }}
         run: |
-          echo "=== Working directory ==="
-          pwd
+          ./build/${{ matrix.preset }}/unit_sec \
+            --gtest_filter="TlsContextTest.*"
 
-          echo "=== OpenSSL ==="
-          openssl version -a
-
-          echo "=== TLS unit tests ==="
-          ctest --test-dir build/${{ matrix.preset }} \
-            -R 'unit\.sec\.TlsContextTest\.' \
-            --output-on-failure -V
-
-      - name: Run complete test suite
+      - name: Run all tests
         run: ctest --preset ${{ matrix.preset }} --output-on-failure
