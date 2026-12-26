@@ -1,6 +1,7 @@
 
 #pragma once
 
+
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -68,5 +69,39 @@ bool constant_time_equals(
     std::string_view a,
     std::string_view b
 );
+
+/// Drops root privileges to the specified user.
+///
+/// The caller must perform any operations requiring root privileges
+/// (such as binding a privileged port) before calling this function.
+///
+/// Throws std::runtime_error if the user cannot be found or any
+/// privilege-dropping operation fails.
+void drop_privileges(const std::string& username);
+
+/// Configures process resource limits.
+///
+/// Raises the soft RLIMIT_NOFILE limit to its hard limit and
+/// disables core dumps.
+///
+/// Throws std::runtime_error if a required operation fails.
+void configure_resource_limits();
+
+/// Enables PR_SET_NO_NEW_PRIVS for the calling thread.
+///
+/// This should be called before creating worker threads so that
+/// subsequently created threads inherit the setting.
+///
+/// Throws std::runtime_error if the operation fails.
+void enable_no_new_privileges();
+
+/// Installs the seccomp syscall allowlist.
+///
+/// Must be called only after the application's required startup
+/// operations and threads have been initialized.
+///
+/// Throws std::runtime_error if filter installation fails.
+void install_seccomp_filter();
+
 
 } // namespace forge
