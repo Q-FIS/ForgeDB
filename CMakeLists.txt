@@ -113,9 +113,24 @@ endif()
 
 find_package(OpenSSL REQUIRED)
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBSECCOMP REQUIRED IMPORTED_TARGET libseccomp)
+
+target_link_libraries(unit_sec PRIVATE
+    forge_core
+    GTest::gtest
+    GTest::gtest_main
+    PkgConfig::LIBSECCOMP
+)
+
+target_link_libraries(forge_core PRIVATE
+    PkgConfig::LIBSECCOMP
+)
+
 target_link_libraries(forge_core PUBLIC
     Threads::Threads
     nlohmann_json::nlohmann_json
     OpenSSL::SSL
     OpenSSL::Crypto
+    PkgConfig::LIBSECCOMP
 )
