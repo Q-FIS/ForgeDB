@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   build-and-test:
+    name: Build and Test (${{ matrix.preset }})
     runs-on: ubuntu-24.04
 
     strategy:
@@ -38,17 +39,38 @@ jobs:
 
       - name: Verify dependencies
         run: |
-          pkg-config --modversion libseccomp
+          echo "=== Compiler ==="
+          g++ --version
+
+          echo "=== CMake ==="
+          cmake --version
+
+          echo "=== OpenSSL ==="
+          openssl version -a
           pkg-config --modversion openssl
 
+          echo "=== libseccomp ==="
+          pkg-config --modversion libseccomp
+
       - name: Configure CMake
-        run: |
-          cmake --preset ${{ matrix.preset }}
+        run: cmake --preset ${{ matrix.preset }}
 
       - name: Build
-        run: |
-          cmake --build --preset ${{ matrix.preset }} -j2
+        run: cmake --build --preset ${{ matrix.preset }} -j2
 
-      - name: Run tests
+      - name: Debug TLS test environment
+        if: always()
         run: |
-          ctest --preset ${{ matrix.preset }} --output-on-failure
+          echo "=== Working directory ==="
+          pwd
+
+          echo "=== OpenSSL ==="
+          openssl version -a
+
+          echo "=== TLS unit tests ==="
+          ctest --test-dir build/${{ matrix.preset }} \
+            -R 'unit\.sec\.TlsContextTest\.' \
+            --output-on-failure -V
+
+      - name: Run complete test suite
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
