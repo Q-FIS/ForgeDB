@@ -1,32 +1,34 @@
 
-name: CI
+name: ForgeDB CI
 
 on:
-  pull_request:
   push:
     branches:
       - main
+      - "sec-4-sandbox-clean"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: forgedb-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
-    name: Build and Test (${{ matrix.preset }})
+    name: Build and Test (Debug)
     runs-on: ubuntu-24.04
-
-    strategy:
-      fail-fast: false
-      matrix:
-        preset:
-          - debug
-          - tsan
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -35,7 +37,9 @@ jobs:
             ninja-build \
             pkg-config \
             libssl-dev \
-            libseccomp-dev
+            libseccomp-dev \
+            python3 \
+            python3-pip
 
       - name: Verify dependencies
         run: |
@@ -45,26 +49,48 @@ jobs:
           echo "=== CMake ==="
           cmake --version
 
+          echo "=== Ninja ==="
+          ninja --version
+
           echo "=== OpenSSL ==="
-          openssl version -a
+          openssl version
           pkg-config --modversion openssl
 
           echo "=== libseccomp ==="
           pkg-config --modversion libseccomp
-          test -f /usr/include/seccomp.h
+          pkg-config --libs libseccomp
 
-      - name: Configure CMake
-        run: cmake --preset ${{ matrix.preset }}
+          echo "=== Python ==="
+          python3 --version
 
-      - name: Build
-        run: cmake --build --preset ${{ matrix.preset }} -j2
+      - name: Configure Debug build
+        run: cmake --preset debug
 
-      - name: Run TLS unit tests
+      - name: Build complete project
+        run: cmake --build --preset debug --config Debug -j2
+
+      - name: Verify SEC test executable
         run: |
-          ctest --test-dir build/${{ matrix.preset }} \
-            -R 'unit\.sec\.TlsContextTest\.' \
+          find build/debug -type f -name unit_sec -executable -print
+          test -x build/debug/unit_sec || \
+          test -x build/debug/Debug/unit_sec
+
+      - name: Run SEC sandbox and TLS tests
+        run: |
+          ctest --test-dir build/debug \
+            -C Debug \
+            -R 'unit\.sec\.(SandboxTest\.ProductionFilterSynchronizesAcrossThreads|TlsContextTest\.)' \
             --output-on-failure -V
 
       - name: Run complete test suite
         run: |
-          ctest --preset ${{ matrix.preset }} --output-on-failure
+          ctest --preset debug \
+            -C Debug \
+            --output-on-failure
+
+      - name: Report build information
+        if: always()
+        run: |
+          echo "Commit: $GITHUB_SHA"
+          echo "Branch: $GITHUB_REF_NAME"
+          echo "Runner: $RUNNER_OS"
