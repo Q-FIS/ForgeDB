@@ -23,3 +23,9 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }} -j 4
       - name: Test
         run: ctest --preset ${{ matrix.preset }}
+
+      - name: Build Release
+        run: cmake --build --preset release -j2
+
+      - name: Run Release CTest
+        run: ctest --test-dir build/release --output-on-failure
