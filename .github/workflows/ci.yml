@@ -5,7 +5,7 @@ on:
   push:
     branches:
       - main
-      - "sec-4-sandbox-clean"
+      - sec-4-sandbox-clean
   pull_request:
     branches:
       - main
@@ -20,7 +20,13 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Build and Test (Debug)
+    strategy:
+      fail-fast: false
+      matrix:
+        preset:
+          - debug
+          - tsan
+
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
@@ -28,7 +34,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install system dependencies
+      - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -43,54 +49,23 @@ jobs:
 
       - name: Verify dependencies
         run: |
-          echo "=== Compiler ==="
           g++ --version
-
-          echo "=== CMake ==="
           cmake --version
-
-          echo "=== Ninja ==="
-          ninja --version
-
-          echo "=== OpenSSL ==="
-          openssl version
           pkg-config --modversion openssl
-
-          echo "=== libseccomp ==="
           pkg-config --modversion libseccomp
           pkg-config --libs libseccomp
-
-          echo "=== Python ==="
           python3 --version
 
-      - name: Configure Debug build
-        run: cmake --preset debug
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
 
-      - name: Build complete project
-        run: cmake --build --preset debug --config Debug -j2
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} -j2
 
       - name: Verify SEC test executable
         run: |
-          find build/debug -type f -name unit_sec -executable -print
-          test -x build/debug/unit_sec || \
-          test -x build/debug/Debug/unit_sec
-
-      - name: Run SEC sandbox and TLS tests
-        run: |
-          ctest --test-dir build/debug \
-            -C Debug \
-            -R 'unit\.sec\.(SandboxTest\.ProductionFilterSynchronizesAcrossThreads|TlsContextTest\.)' \
-            --output-on-failure -V
+          test -x build/${{ matrix.preset }}/unit_sec
 
       - name: Run complete test suite
         run: |
-          ctest --preset debug \
-            -C Debug \
-            --output-on-failure
-
-      - name: Report build information
-        if: always()
-        run: |
-          echo "Commit: $GITHUB_SHA"
-          echo "Branch: $GITHUB_REF_NAME"
-          echo "Runner: $RUNNER_OS"
+          ctest --preset ${{ matrix.preset }} --output-on-failure
