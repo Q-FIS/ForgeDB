@@ -1,9 +1,7 @@
 
-
-```yaml
 name: CI
 
-on:
+'on':
   pull_request:
   push:
     branches: [main]
@@ -35,5 +33,3 @@ jobs:
 
       - name: Test
         run: ctest --preset ${{ matrix.preset }}
-```
-
