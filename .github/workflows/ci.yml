@@ -1,6 +1,7 @@
+
 name: CI
 
-on:
+'on':
   pull_request:
   push:
     branches: [main]
@@ -8,18 +9,66 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04
+
     strategy:
       fail-fast: false
       matrix:
-        preset: [debug, tsan]   # debug = AddressSanitizer + UBSan, tsan = ThreadSanitizer
+        preset: [debug, tsan]
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libseccomp-dev \
+            libssl-dev \
+            openssl
+
+      - name: Generate temporary TLS test certificates
+        run: |
+          mkdir -p certs
+
+          # Generate test CA
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout certs/test-ca-key.pem \
+            -out certs/test-ca.pem \
+            -days 365 \
+            -subj "/CN=ForgeDB Test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+          # Generate server key and certificate request
+          openssl req -new -newkey rsa:2048 -nodes \
+            -keyout certs/server-key.pem \
+            -out certs/server.csr \
+            -subj "/CN=localhost"
+
+          # Sign server certificate with test CA
+          openssl x509 -req \
+            -in certs/server.csr \
+            -CA certs/test-ca.pem \
+            -CAkey certs/test-ca-key.pem \
+            -CAcreateserial \
+            -out certs/server-cert.pem \
+            -days 365 \
+            -sha256 \
+            -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1")
+
+          # Remove temporary CA private key and CSR
+          rm -f certs/test-ca-key.pem certs/server.csr certs/test-ca.srl
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} -j 4
+
       - name: Let ThreadSanitizer run on this kernel
         if: matrix.preset == 'tsan'
         run: sudo sysctl vm.mmap_rnd_bits=28
-      - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
-      - name: Build
-        run: cmake --build --preset ${{ matrix.preset }} -j 4
+
       - name: Test
         run: ctest --preset ${{ matrix.preset }}
