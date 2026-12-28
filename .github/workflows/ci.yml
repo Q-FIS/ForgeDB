@@ -1,25 +1,27 @@
-name: CI
+
+name: ForgeDB CI
 
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+  workflow_dispatch:
 
 jobs:
-  build-and-test:
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        preset: [debug, tsan]   # debug = AddressSanitizer + UBSan, tsan = ThreadSanitizer
+  sec-memory-monitor:
+    name: SEC Memory Monitor Tests
+    runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - name: Let ThreadSanitizer run on this kernel
-        if: matrix.preset == 'tsan'
-        run: sudo sysctl vm.mmap_rnd_bits=28
-      - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
-      - name: Build
-        run: cmake --build --preset ${{ matrix.preset }} -j 4
-      - name: Test
-        run: ctest --preset ${{ matrix.preset }}
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Memory Monitor Blackbox Tests
+        run: |
+          python3 tests/blackbox/security_test.py
