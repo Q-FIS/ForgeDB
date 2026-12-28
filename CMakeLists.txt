@@ -20,6 +20,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)  # lets editors (VS Code, CLion) understan
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # Downloaded automatically the first time you configure.
@@ -40,8 +41,12 @@ include(GoogleTest)
 file(GLOB_RECURSE FORGE_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
 add_library(forge_core STATIC ${FORGE_SOURCES})
 target_include_directories(forge_core PUBLIC include)
-target_link_libraries(forge_core PUBLIC Threads::Threads nlohmann_json::nlohmann_json)
-
+target_link_libraries(forge_core PUBLIC
+    Threads::Threads
+    nlohmann_json::nlohmann_json
+    OpenSSL::SSL
+    OpenSSL::Crypto
+)
 # ---- The programs ----------------------------------------------------------
 add_executable(forgedb apps/forgedb.cpp)        # the server       (APP)
 add_executable(forge apps/forge.cpp)            # the client CLI   (CLI)
@@ -80,6 +85,10 @@ foreach(dir ${UNIT_DIRS})
       add_executable(unit_${component} ${unit_sources})
       target_include_directories(unit_${component} PRIVATE tests)
       target_link_libraries(unit_${component} PRIVATE forge_core GTest::gtest_main)
+      if(component STREQUAL "sec")
+  find_library(SECCOMP_LIBRARY seccomp REQUIRED)
+  target_link_libraries(unit_${component} PRIVATE ${SECCOMP_LIBRARY})
+endif()
       gtest_discover_tests(unit_${component} TEST_PREFIX unit.${component}.
                            DISCOVERY_TIMEOUT 30 PROPERTIES TIMEOUT 120)
     endif()
